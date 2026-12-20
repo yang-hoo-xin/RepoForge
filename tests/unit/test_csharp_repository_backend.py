@@ -281,6 +281,22 @@ def test_diagnostic_environment_cannot_override_process_guard_before_sdk_dispatc
     assert calls == []
 
 
+@pytest.mark.parametrize("platform", ["posix", "nt"])
+def test_sdk_child_environment_only_folds_protected_aliases_on_posix(monkeypatch, platform):
+    inherited = {"DotNet_Cli_Home": "host", "DOTNET_CLI_HOME": "other",
+                 "Diagnostics": "inherited", "KEEP": "value"}
+    monkeypatch.setattr(owner.nuget, "os", SimpleNamespace(name=platform, environ=inherited))
+    profile = SimpleNamespace(environment={"DOTNET_CLI_HOME": "local", "DIAGNOSTICS": "on"},
+                              protected_environment=(("DOTNET_CLI_HOME", "local"),))
+    result = owner.nuget._process_environment(profile)
+    assert result == {"DOTNET_CLI_HOME": "local", "DIAGNOSTICS": "on", "KEEP": "value",
+                      **({"Diagnostics": "inherited"} if platform == "posix" else {})}
+    assert inherited["DotNet_Cli_Home"] == "host" and inherited["DOTNET_CLI_HOME"] == "other"
+    profile.environment["dotnet_cli_home"] = "not-authorized"
+    with pytest.raises(ValueError, match="DOTNET_PROCESS_ENVIRONMENT_GUARD_FAILED"):
+        owner.nuget._process_environment(profile)
+
+
 @pytest.mark.parametrize("entry", ["build", "test"])
 def test_sdk_callers_replace_inherited_windows_case_aliases_before_dispatch(
         tmp_path, monkeypatch, entry):

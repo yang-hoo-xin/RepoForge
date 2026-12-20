@@ -327,19 +327,19 @@ def _run_nuget_isolated_verification_command(
 
 
 def _process_environment(profile: NuGetIsolatedBuildProfile) -> dict[str, str]:
-    """Merge the final child environment without Windows case aliases.
+    """Merge SDK overrides without inherited aliases of protected names.
 
     Scope: SDK subprocesses owned by this NuGet profile.
-    为什么要有它：Windows 环境名大小写不敏感，宿主别名不能与任务保护值同时进入 SDK 子进程。
+    为什么要有它：SDK 保护项在各平台都按名称忽略大小写校验，其他变量沿用宿主系统的大小写语义。
     """
     environment = os.environ.copy()
     overrides = profile.environment
-    if os.name == "nt":
-        names = {key.casefold() for key in overrides}
+    protected = dict(getattr(profile, "protected_environment", ()))
+    names = {key.casefold() for key in (overrides if os.name == "nt" else protected)}
+    if names:
         environment = {key: value for key, value in environment.items()
                        if key.casefold() not in names}
     environment.update(overrides)
-    protected = dict(getattr(profile, "protected_environment", ()))
     for name, expected in protected.items():
         matching = [(key, value) for key, value in environment.items()
                     if key.casefold() == name.casefold()]
