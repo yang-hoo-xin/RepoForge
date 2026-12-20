@@ -10,6 +10,12 @@ const path = process.platform === 'win32' ? 'C:/repoforge-launcher-test' : '/tmp
 const configuration = { pythonExecutable: `${path}/python`, repositoryRoot: path,
   executionConfigPath: `${path}/execution.json`, repositoryOnly: true, ordinaryMessages: true };
 
+async function createTestPackage(root) {
+  // 为什么要有它：显式包可以优先于可编辑安装，保证取消、审阅和续接均运行本用例的脚本。
+  await mkdir(join(root, 'scripts'));
+  await writeFile(join(root, 'scripts', '__init__.py'), '');
+}
+
 test('repository only registers /repo and the ordinary-message hook without legacy task metadata', () => {
   const commands = [], hooks = [];
   apply({ commands: { register: value => commands.push(value), execute() {} },
@@ -26,7 +32,7 @@ test('repository only requires a selected execution config and leaves legacy val
 
 test('cancel stops only the active backend that belongs to the same chat', {skip:!process.env.MOD_AGENT_PYTHON}, async () => {
   const root = await mkdtemp(join(tmpdir(), 'repoforge-cancel-'));
-  await mkdir(join(root, 'scripts'));
+  await createTestPackage(root);
   await writeFile(join(root, 'scripts', 'dsh_run_request.py'), "import time\nfrom pathlib import Path\nPath('started').touch()\ntime.sleep(15)\n");
   const commands = new Map();
   apply({commands:{register:c=>commands.set(c.name,c),execute(){}},on(){}}, {...configuration,repositoryRoot:root,
@@ -49,7 +55,7 @@ test('cancel stops only the active backend that belongs to the same chat', {skip
 test('review reads only the current conversation and the host-pinned external result', {skip: !process.env.MOD_AGENT_PYTHON}, async () => {
   const root = await mkdtemp(join(tmpdir(), 'repoforge-review-'));
   const selected = join(await realpath(root), 'selected.json');
-  await mkdir(join(root, 'scripts'));
+  await createTestPackage(root);
   await writeFile(join(root, 'scripts/dsh_run_request.py'), `import json,sys
 from pathlib import Path
 assert "--route-request" in sys.argv
@@ -110,7 +116,7 @@ print(json.dumps({"read_only":True,"review":{"run_id":"r1","candidate_ref":"vers
 test('ordinary restart preserves the caller turn and manual /repo is still distinct',
   { skip: !process.env.MOD_AGENT_PYTHON }, async () => {
     const root = await mkdtemp(join(tmpdir(), 'repoforge-only-'));
-    await mkdir(join(root, 'scripts'));
+    await createTestPackage(root);
     await writeFile(join(root, 'scripts/dsh_run_request.py'), `import json,sys
 from pathlib import Path
 with Path('calls.jsonl').open('a', encoding='utf-8') as f:

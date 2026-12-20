@@ -80,6 +80,8 @@ test('ordinary next-day request binds the actually displayed failed candidate af
     const root=await mkdtemp(join(tmpdir(),'rf-resumed-'));
     const {mkdir}=await import('node:fs/promises');
     await mkdir(join(root,'scripts'));
+    // 为什么要有它：让本次会话使用隔离的测试包，避免导入开发环境中已安装的 RepoForge。
+    await writeFile(join(root, 'scripts', '__init__.py'), '');
     const run='dsh_'+'a'.repeat(32),candidate='v2/candidate/'+'b'.repeat(64)+'.json';
     const chat='restored';
     const identity=id=>'conversation_'+createHash('sha256').update(id).digest('hex');
