@@ -26,6 +26,7 @@ StageName = Literal[
     "binding_resolution",
     "repair_plan",
     "evaluation",
+    "explained",
     "done",
     "blocked",
 ]

@@ -51,6 +51,27 @@ def client(tmp_path):
 HEADERS = {"Authorization": "Bearer unit-test-only", "Idempotency-Key": "one-request"}
 
 
+def test_chat_can_resolve_its_original_background_submission_through_authenticated_status(client, monkeypatch):
+    http, store, config = client
+    digest = hashlib.sha256(config.agent_profiles["registered"].read_bytes()).hexdigest()
+    key = "rf_" + "d" * 64
+    payload = {"profile_id": "registered", "description": "fix this", "conversation_id":"conversation_abc",
+               "turn_id":"command_abc", "repository_repair_profile_sha256":digest}
+    headers = {**HEADERS, "Idempotency-Key":key}
+    for change, code in (({"repository_repair_profile_sha256":"e"*64},409), ({"turn_id":None},422)):
+        assert http.post("/v1/jobs",headers=headers,json={"kind":"agent","payload":{**payload,**change}}).status_code == code
+    assert not store.calls
+    assert http.post("/v1/jobs",headers=headers,json={"kind":"agent","payload":payload}).status_code == 202
+    monkeypatch.setattr(store, "get_by_submission_key", lambda k: {
+        "id":"a"*32,"kind":"agent","payload":store.calls[0][1],"state":"queued"} if k == key else None, raising=False)
+    url = "/v1/repository-job-requests/" + key
+    assert http.get(url).status_code == 401
+    saved = http.get(url,headers=headers).json()
+    assert (saved["state"],saved["conversation_id"],saved["turn_id"],saved["profile_sha256"]) == (
+        "queued",payload["conversation_id"],payload["turn_id"],digest)
+    assert "description" not in str(saved)
+
+
 def test_submit_binds_config_and_does_not_expose_internal_fields(client):
     http, store, config = client
     response = http.post("/v1/jobs", headers=HEADERS, json={"kind": "query", "payload": {"query": "JSON arrays"}})

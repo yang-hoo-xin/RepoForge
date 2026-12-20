@@ -1,0 +1,506 @@
+"""Built-in artifact declarations, in registration order."""
+
+# 为什么要有它：运行时与只读查询共用这些字面量，查询其它工作树不会执行其中的代码。
+# 为什么要有它：每条依赖只声明一次。required_exact 同时要求存在和精确版本，conditional_exact 沿用条件校验。
+CONTRACTS = (
+    {
+        "artifact_type": "request_planning_report",
+        "producer_stage": "request_planning",
+        "required_fields": [
+            "blocked", "feature_id", "message", "node_name", "requires_hook_evidence",
+            "requires_runtime_evidence", "risk_level", "route", "stage", "uncertainties",
+            "user_request",
+        ],
+        "consumer_stages": ["blocked", "dashboard", "draft_feature_spec", "planning_brief"],
+        "dashboard_projection": ["message", "route", "risk_level", "blocked"],
+    },
+    {
+        "artifact_type": "mod_planning_brief",
+        "producer_stage": "planning_brief",
+        "required_fields": [
+            "blocked", "blockers", "decision", "feature_id", "handoff", "knowledge_query_plan",
+            "message", "next_action", "node_name", "planning_options", "request_type",
+            "retrieved_experience", "selected_plan", "stage", "user_intent",
+            "verification_boundary",
+        ],
+        "consumer_stages": ["dashboard", "draft_feature_spec", "retrieve_evidence"],
+        "upstreams": {"request_planning_report": "required"},
+        "dashboard_projection": ["message", "decision", "request_type", "next_action"],
+    },
+    {
+        "artifact_type": "feature_spec",
+        "producer_stage": "feature_spec",
+        "required_fields": [
+            "acceptance_criteria", "blocked", "blockers", "evidence_requirements", "feature_id",
+            "message", "node_name", "non_goals", "risk_level", "runtime_verification_plan", "stage",
+            "target_behavior", "target_mod", "user_request",
+        ],
+        "consumer_stages": [
+            "build", "create_implementation_plan", "dashboard", "retrieve_evidence",
+        ],
+        "dashboard_projection": ["message", "target_behavior", "risk_level", "blocked"],
+    },
+    {
+        "artifact_type": "evidence_run_attempt",
+        "producer_stage": "evidence_retrieval",
+        "required_fields": [
+            "accepted_model_actions", "external_model_calls", "failure", "failure_attribution",
+            "message", "model_calls", "model_execution", "node_name", "provider_turns",
+            "request_id", "run_id", "run_validity", "stage", "terminal_stage",
+            "tool_calls_executed",
+        ],
+        "consumer_stages": ["dashboard", "eval"],
+        "allowed_statuses": ["failed", "running", "success"],
+        "dashboard_projection": [
+            "message", "run_id", "run_validity", "terminal_stage", "model_calls",
+            "external_model_calls", "accepted_model_actions", "tool_calls_executed",
+            "failure_attribution",
+        ],
+    },
+    {
+        "artifact_type": "evidence_post_run_validation",
+        "producer_stage": "post_run_validation",
+        "required_fields": [
+            "affects_runtime_route", "domain_validation", "limitations", "lineage_checks",
+            "lineage_passed", "lineage_schema_version", "message", "node_name", "request_id",
+            "run_id", "runtime_outcome", "stage",
+        ],
+        "consumer_stages": ["dashboard", "eval"],
+        "allowed_statuses": ["blocked", "failed", "success"],
+        "upstreams": {"evidence_pack": "required", "workflow_trace": "required"},
+        "dashboard_projection": ["message", "run_id", "lineage_passed"],
+    },
+    {
+        "artifact_type": "evidence_pack",
+        "producer_stage": "evidence_retrieval",
+        "required_fields": [
+            "authoritative_for_patch", "authority", "blockers", "can_generate_patch",
+            "disabled_modes", "excluded", "gaps", "identity_field_mapping",
+            "identity_schema_version", "items", "message", "missing_evidence", "node_name", "query",
+            "readiness", "retrieval_methods_used", "stage", "timing", "trace_refs",
+        ],
+        "consumer_stages": [
+            "build", "create_implementation_plan", "dashboard", "generate_patch_proposal",
+        ],
+        "upstreams": {"feature_spec": "required"},
+        "dashboard_projection": [
+            "message", "readiness", "can_generate_patch", "authority", "authoritative_for_patch",
+            "budget_summary",
+        ],
+    },
+    {
+        "artifact_type": "implementation_plan",
+        "producer_stage": "implementation_plan",
+        "required_fields": [
+            "blockers", "blocking", "evidence_refs", "evidence_source_paths", "feature_id",
+            "message", "node_name", "open_questions", "proposed_changes", "rollback_plan",
+            "side_effect_boundaries", "stage", "target_files", "target_symbols", "test_plan",
+        ],
+        "consumer_stages": ["binding_resolution", "dashboard", "generate_patch_proposal"],
+        "upstreams": {"evidence_pack": "required", "feature_spec": "required"},
+        "dashboard_projection": ["message", "target_files", "blocking"],
+    },
+    {
+        "artifact_type": "patch_proposal",
+        "producer_stage": "patch_proposal",
+        "required_fields": [
+            "blocked", "blockers", "change_units", "context_pack", "diff_intent", "evidence_refs",
+            "expected_tests", "feature_id", "files", "manual_review_notes", "message",
+            "no_op_status", "node_name", "proposal_id", "risk_assessment", "rollback_hints",
+            "scope_boundary", "stage", "summary",
+        ],
+        "consumer_stages": ["binding_resolution", "dashboard", "dry_run_apply", "review_proposal"],
+        "upstreams": {"evidence_pack": "required", "implementation_plan": "required"},
+        "dashboard_projection": ["message", "files", "blocked"],
+    },
+    {
+        "artifact_type": "critic_assessment",
+        "producer_stage": "proposal_review",
+        "required_fields": [
+            "aggregation_method", "applicability", "assessor_id", "assessor_kind",
+            "dimension_scores", "dimension_weights", "findings", "independence_boundary",
+            "limitations", "message", "node_name", "policy_threshold", "policy_version",
+            "score_scale", "stage", "subject_artifact_hash", "subject_artifact_ref", "subject_type",
+            "total_score", "verdict",
+        ],
+        "consumer_stages": ["dashboard", "review_proposal"],
+        "upstreams": {
+            "evidence_pack": "required",
+            "feature_spec": "required",
+            "implementation_plan": "required",
+            "patch_proposal": "required_exact",
+        },
+        "dashboard_projection": ["message", "assessor_kind", "total_score", "verdict"],
+    },
+    {
+        "artifact_type": "proposal_review",
+        "producer_stage": "proposal_review",
+        "required_fields": [
+            "allowed_next_stage", "checked_rules", "decision", "findings", "message", "node_name",
+            "required_changes", "stage", "trace_metrics",
+        ],
+        "consumer_stages": ["dashboard", "dry_run_apply"],
+        "upstreams": {"patch_proposal": "required"},
+        "dashboard_projection": ["message", "decision", "allowed_next_stage"],
+    },
+    {
+        "artifact_type": "dry_run_result",
+        "producer_stage": "dry_run_apply",
+        "required_fields": ["message", "node_name", "stage"],
+        "consumer_stages": ["build", "dashboard"],
+        "upstreams": {"patch_proposal": "required", "proposal_review": "required"},
+        "dashboard_projection": ["message"],
+    },
+    {
+        "artifact_type": "isolated_apply_result",
+        "producer_stage": "isolated_apply",
+        "required_fields": [
+            "actual_write_performed", "approved_by_review", "approved_by_user", "changed_files",
+            "execution_mode", "message", "node_name", "real_patch_applied", "stage",
+        ],
+        "consumer_stages": ["build", "dashboard"],
+        "upstreams": {
+            "dry_run_result": "required",
+            "patch_proposal": "required",
+            "proposal_review": "required",
+        },
+        "dashboard_projection": ["message", "real_patch_applied", "changed_files"],
+    },
+    {
+        "artifact_type": "build_result",
+        "producer_stage": "build",
+        "required_fields": [
+            "artifact_verification", "claims_real_build_success", "command", "diagnostics",
+            "duration_ms", "error_class", "errors", "execution_mode", "exit_code",
+            "expected_artifacts", "feature_id", "message", "node_name", "real_build_performed",
+            "repair_handoff", "stage", "status", "stderr_path", "stdout_path", "verified_artifacts",
+            "warnings",
+        ],
+        "consumer_stages": ["collect_runtime_evidence", "dashboard", "evaluate", "repair_plan"],
+        "required_one_of_upstream_artifact_groups": [
+            ["dry_run_result", "feature_spec"], ["dry_run_result", "evidence_pack"],
+        ],
+        "dashboard_projection": ["message", "status", "error_class"],
+    },
+    {
+        "artifact_type": "runtime_evidence",
+        "producer_stage": "runtime_evidence",
+        "required_fields": [
+            "acceptance_contract", "acceptance_status", "acceptance_verified",
+            "build_artifact_hash", "build_artifact_ref", "claims_real_runtime_success",
+            "evidence_items", "evidence_source", "execution_mode", "feature_id",
+            "gameplay_behavior_verified", "limitations", "message", "node_name",
+            "non_goal_preservation", "non_goals_checked", "plugin_marker_binding",
+            "raw_supplied_output", "real_runtime_performed", "run_id", "runtime_trust_binding",
+            "screenshot_refs", "sources", "stage", "startup_loaded", "verification_status",
+        ],
+        "consumer_stages": ["binding_resolution", "dashboard", "evaluate", "repair_plan"],
+        "upstreams": {"build_result": "required"},
+        "dashboard_projection": ["message"],
+    },
+    {
+        "artifact_type": "edit_authority_request",
+        "producer_stage": "edit_authority_request",
+        "required_fields": [
+            "authority_granted", "feature_id", "message", "node_name", "registry_mutation_allowed",
+            "repair_planner_allowed", "request_hash", "request_payload", "run_id",
+            "source_patch_allowed", "stage", "status",
+        ],
+        "consumer_stages": ["dashboard", "edit_authority_approval"],
+        "upstreams": {
+            "feature_spec": "required_exact",
+            "implementation_plan": "required_exact",
+            "patch_proposal": "required_exact",
+            "runtime_evidence": "required_exact",
+        },
+        "dashboard_projection": ["message", "status", "request_hash", "authority_granted"],
+    },
+    {
+        "artifact_type": "edit_authority_approval",
+        "producer_stage": "edit_authority_approval",
+        "required_fields": [
+            "approval_hash", "approved_by", "feature_id", "message", "node_name",
+            "repair_planner_allowed", "run_id", "source_patch_allowed", "stage", "status",
+        ],
+        "consumer_stages": [
+            "binding_resolution", "dashboard", "evidence_retrieval", "implementation_plan",
+        ],
+        "upstreams": {
+            "edit_authority_request": "required_exact",
+            "resume_report": "required_exact",
+        },
+        "dashboard_projection": [
+            "message", "status", "approval_hash", "repair_planner_allowed", "source_patch_allowed",
+        ],
+    },
+    {
+        "artifact_type": "repair_planning_request",
+        "producer_stage": "repair_planning_authority_request",
+        "required_fields": [
+            "artifact_materialization_allowed", "authority_granted", "build_allowed", "feature_id",
+            "message", "node_name", "repair_planner_allowed", "request_hash", "request_payload",
+            "run_id", "runtime_allowed", "source_patch_allowed", "stage", "status",
+        ],
+        "consumer_stages": ["dashboard", "repair_planning_approval"],
+        "upstreams": {"binding_resolution": "required_exact"},
+        "dashboard_projection": ["message", "status", "request_hash", "authority_granted"],
+    },
+    {
+        "artifact_type": "repair_planning_approval",
+        "producer_stage": "repair_planning_approval",
+        "required_fields": [
+            "allowed_actions", "approval_hash", "approved_at", "approved_by",
+            "artifact_materialization_allowed", "build_allowed", "feature_id", "forbidden_actions",
+            "message", "node_name", "repair_planner_allowed",
+            "repair_planning_authority_request_revision", "request_hash", "resume_report_revision",
+            "run_id", "runtime_allowed", "source_patch_allowed", "stage", "status",
+        ],
+        "consumer_stages": [
+            "dashboard", "repair_hypothesis_set", "repair_plan", "root_cause_evidence",
+        ],
+        "upstreams": {
+            "repair_planning_request": "required_exact",
+            "resume_report": "required_exact",
+        },
+        "dashboard_projection": ["message", "status", "approval_hash", "repair_planner_allowed"],
+    },
+    {
+        "artifact_type": "root_cause_evidence",
+        "producer_stage": "root_cause_evidence",
+        "required_fields": [
+            "audio_audibility", "binding_identity", "binding_resolution_revision",
+            "confirmed_mechanism", "diagnostic_identity", "direct_failure_mechanism",
+            "evidence_gaps", "evidence_items", "excluded_for_observed_event",
+            "failed_feature_spec_criterion", "failure_owner", "feature_id", "formal_lineage",
+            "formal_runtime_evidence", "immutable_limitations", "message", "node_name",
+            "planning_run_id", "preprojection_hash", "product_acceptance", "product_identity",
+            "repair_planning_authority_approval_revision",
+            "repair_planning_authority_request_revision", "runtime_result_identity",
+            "schema_version", "source_patch_allowed", "stage", "unresolved", "yellow_x_repaired",
+        ],
+        "consumer_stages": ["dashboard", "repair_hypothesis_set", "repair_plan"],
+        "upstreams": {
+            "binding_resolution": "required_exact",
+            "repair_planning_approval": "required_exact",
+            "repair_planning_request": "required_exact",
+        },
+        "dashboard_projection": [
+            "message", "failure_owner", "direct_failure_mechanism", "product_acceptance",
+        ],
+    },
+    {
+        "artifact_type": "repair_hypothesis_set",
+        "producer_stage": "repair_hypothesis_set",
+        "required_fields": [
+            "binding_resolution_revision", "feature_id", "hypotheses", "message", "node_name",
+            "planning_run_id", "preprojection_hash", "repair_planning_authority_approval_revision",
+            "root_cause_evidence_revision", "schema_version", "selection_status",
+            "source_patch_allowed", "stage",
+        ],
+        "consumer_stages": ["dashboard", "repair_plan"],
+        "upstreams": {
+            "binding_resolution": "required_exact",
+            "repair_planning_approval": "required_exact",
+            "root_cause_evidence": "required_exact",
+        },
+        "dashboard_projection": ["message", "selection_status"],
+    },
+    {
+        "artifact_type": "manual_evidence",
+        "producer_stage": "runtime_evidence",
+        "required_fields": [
+            "acceptance_contract", "acceptance_status", "acceptance_verified",
+            "build_artifact_hash", "build_artifact_ref", "claims_real_runtime_success",
+            "evidence_items", "evidence_source", "execution_mode", "feature_id",
+            "gameplay_behavior_verified", "limitations", "message", "node_name",
+            "non_goal_preservation", "non_goals_checked", "plugin_marker_binding",
+            "raw_supplied_output", "real_runtime_performed", "run_id", "runtime_trust_binding",
+            "screenshot_refs", "sources", "stage", "startup_loaded", "verification_status",
+        ],
+        "consumer_stages": ["dashboard", "evaluate", "repair_plan"],
+        "upstreams": {"build_result": "required"},
+        "dashboard_projection": ["message", "verification_status", "acceptance_status"],
+    },
+    {
+        "artifact_type": "screenshot_registry",
+        "producer_stage": "runtime_evidence",
+        "required_fields": [
+            "acceptance_status", "captioned_count", "claims_real_runtime_success", "feature_id",
+            "limitations", "message", "missing_caption_count", "node_name", "screenshot_count",
+            "screenshots", "stage", "verification_status",
+        ],
+        "consumer_stages": ["dashboard", "evaluate", "repair_plan"],
+        "upstreams": {"build_result": "required"},
+        "dashboard_projection": [
+            "message", "screenshot_count", "captioned_count", "verification_status",
+            "acceptance_status",
+        ],
+    },
+    {
+        "artifact_type": "binding_resolution",
+        "producer_stage": "binding_resolution",
+        "required_fields": [
+            "allowed_edit_binding_ids", "binding_gap", "binding_proposal_request", "blockers",
+            "feature_id", "implementation_plan_revision", "message", "node_name",
+            "patch_proposal_revision", "resolved_repair_target", "result_type", "run_id",
+            "runtime_evidence_revision", "stage",
+        ],
+        "consumer_stages": ["dashboard", "repair_plan"],
+        "upstreams": {
+            "implementation_plan": "required",
+            "patch_proposal": "required",
+            "runtime_evidence": "required",
+        },
+        "dashboard_projection": [
+            "message", "result_type", "binding_gap", "binding_proposal_request",
+        ],
+    },
+    {
+        "artifact_type": "repair_plan",
+        "producer_stage": "repair_plan",
+        "required_fields": [
+            "allowed_next_stage", "blockers", "evidence_refs", "failure_class", "failure_evidence",
+            "failure_source", "feature_id", "forbidden_regressions", "hypothesis", "message",
+            "minimal_changes", "node_name", "recommended_fix_strategy", "repair_id",
+            "requires_new_evidence", "retry_budget", "retry_budget_remaining", "retry_count",
+            "retry_exhausted", "root_cause_hypotheses", "scope_expansion_allowed", "stage",
+            "stop_condition",
+        ],
+        "consumer_stages": ["dashboard", "generate_patch_proposal"],
+        "upstreams": {"patch_proposal": "conditional_exact"},
+        "required_one_of_upstream_artifact_groups": [
+            ["build_result", "proposal_review", "root_cause_evidence", "runtime_evidence"],
+        ],
+        "dashboard_projection": [
+            "message", "failure_source", "failure_class", "retry_budget_remaining",
+        ],
+    },
+    {
+        "artifact_type": "eval_report",
+        "producer_stage": "evaluation",
+        "required_fields": [
+            "acceptance_contract", "claims_real_success", "evaluation_gate", "execution_mode",
+            "input_acceptance_status", "input_acceptance_verified", "message", "node_name",
+            "requested_behavior_status", "stage", "v1_acceptance_blockers", "v1_acceptance_status",
+            "verdict", "workflow_completion_status",
+        ],
+        "consumer_stages": ["dashboard", "done"],
+        "upstreams": {"build_result": "required"},
+        "dashboard_projection": [
+            "message", "workflow_completion_status", "requested_behavior_status",
+        ],
+    },
+    # 为什么要有它：策略与执行来源沿用正常 ArtifactStore，通用消费者也须识别其不可变原件。
+    {
+        "artifact_type": "strategy_experience",
+        "producer_stage": "strategy_experience",
+        "required_fields": ["kind", "schema_version"],
+        "consumer_stages": ["dashboard", "evaluation", "strategy_experience", "task_agent"],
+        "allowed_statuses": ["success"],
+        "eval_visibility": False,
+    },
+    {
+        "artifact_type": "task_memory",
+        "producer_stage": "task_memory",
+        "required_fields": [
+            "applicability", "authority", "evidence_refs", "expires_at", "facts",
+            "invalidation_conditions", "lesson_id", "message", "node_name", "outcome",
+            "previous_revision_ref", "request", "revision", "schema_version", "stage", "unknowns",
+        ],
+        "consumer_stages": ["dashboard", "implementation_plan", "planning_brief", "task_memory"],
+        "allowed_statuses": ["success"],
+        "dashboard_projection": ["lesson_id", "revision", "authority", "outcome"],
+        "eval_visibility": False,
+    },
+    {
+        "artifact_type": "workflow_trace",
+        "producer_stage": "workflow",
+        "required_fields": ["message", "node_name", "stage"],
+        "consumer_stages": ["dashboard", "eval"],
+    },
+    {
+        "artifact_type": "workflow_checkpoint",
+        "producer_stage": "checkpoint",
+        "required_fields": [
+            "artifact_hashes", "artifact_refs", "checkpoint_id", "checkpoint_policy",
+            "checkpoint_stage", "feature_id", "interrupt_reason", "message", "node_name",
+            "request_id", "resume_allowed_fields", "resume_binding", "run_id", "stage",
+            "state_snapshot", "status",
+        ],
+        "consumer_stages": ["dashboard", "eval", "resume"],
+        "dashboard_projection": ["message", "checkpoint_id", "checkpoint_stage", "status"],
+    },
+    {
+        "artifact_type": "resume_report",
+        "producer_stage": "resume",
+        "required_fields": [
+            "allowed", "applied_updates", "blockers", "checkpoint_id", "decision", "message",
+            "node_name", "reason", "resume_id", "resume_stage", "run_id", "stage", "stale_reasons",
+            "status",
+        ],
+        "consumer_stages": [
+            "dashboard", "edit_authority_approval", "eval", "repair_planning_approval",
+        ],
+        "upstreams": {"workflow_checkpoint": "required_exact"},
+        "dashboard_projection": ["message", "resume_id", "resume_stage", "allowed"],
+    },
+    {
+        "artifact_type": "job_status",
+        "producer_stage": "mcp_job",
+        "required_fields": [
+            "artifact_refs", "created_at", "error", "finished_at", "job_id", "job_type", "message",
+            "node_name", "stage", "started_at", "status", "trace_refs",
+        ],
+        "consumer_stages": ["dashboard", "eval", "mcp"],
+        "dashboard_projection": [
+            "message", "job_id", "job_type", "status", "artifact_refs", "budget_summary",
+        ],
+    },
+    {
+        "artifact_type": "git_change_record",
+        "producer_stage": "git_audit",
+        "required_fields": [
+            "base_revision", "changed_files", "commit_diff_hash", "commit_sha", "diff_hash",
+            "dirty_tree_policy", "message", "node_name", "proposal_binding", "record_id",
+            "replay_command", "rollback_hint", "stage", "working_tree",
+        ],
+        "consumer_stages": ["dashboard", "eval", "repair_plan"],
+        "dashboard_projection": [
+            "message", "base_revision", "commit_sha", "changed_files", "diff_hash",
+            "dirty_tree_policy", "rollback_hint",
+        ],
+    },
+    {
+        "artifact_type": "knowledge_index_report",
+        "producer_stage": "knowledge_index",
+        "required_fields": [
+            "failed_files", "indexed_files", "message", "node_name", "skipped_files", "source_id",
+            "stage", "symbols_indexed", "total_files",
+        ],
+        "consumer_stages": ["dashboard", "eval", "retrieve_evidence"],
+        "dashboard_projection": [
+            "message", "source_id", "total_files", "indexed_files", "skipped_files",
+            "symbols_indexed",
+        ],
+    },
+    {
+        "artifact_type": "workflow_summary",
+        "producer_stage": "done",
+        "required_fields": [
+            "claims_real_build_success", "claims_real_mod_success", "claims_real_runtime_success",
+            "execution_mode", "final_status", "message", "node_name", "requested_behavior_status",
+            "stage", "v1_acceptance_blockers", "v1_acceptance_status", "workflow_completion_status",
+        ],
+        "consumer_stages": ["dashboard", "eval"],
+        "dashboard_projection": [
+            "message", "workflow_completion_status", "requested_behavior_status",
+        ],
+    },
+    {
+        "artifact_type": "blocked_report",
+        "producer_stage": "blocked",
+        "required_fields": ["message", "node_name", "stage"],
+        "consumer_stages": ["dashboard", "eval"],
+        "dashboard_projection": ["message"],
+    },
+)

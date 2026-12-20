@@ -1,0 +1,3 @@
+name: RepoForge Agent
+description: 通过当前工作区的 RepoForge Agent 调查仓库、解释行为或请求修复。
+order: 1

@@ -15,6 +15,10 @@ function loadBundle(path, require = () => assert.fail('This module needs no valu
     console, setTimeout, clearTimeout, URL, AbortController,
   }, { filename: path });
   assert.ok(registration?.factory);
+  if (path === clientPath) {
+    const manifest = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
+    assert.equal(registration.id, manifest.name);
+  }
   return registration.factory(require);
 }
 
@@ -35,7 +39,7 @@ const event = (seq, type, data) => ({ seq, type, data, time: '2026-09-07T00:00:0
 const run = event(1, 'command/run', { commandId: 'query-one', name: 'mod-status', args: 'run-013', source: { kind: 'user' } });
 const done = event(2, 'command/done', { commandId: 'query-one', kind: 'success', text: '{\n  "status": "blocked"\n}' });
 
-for (const name of ['mod', 'mod-continue', 'mod-resume', 'mod-observe', 'mod-new', 'mod-tasks', 'mod-deployment', 'mod-deploy', 'mod-submit', 'mod-review', 'mod-approve', 'mod-reject', 'mod-run', 'mod-delivery', 'mod-deliver', 'mod-decline', 'mod-investigate', 'mod-remember', 'mod-memory']) test(`${name} result activates the existing conversation without a fake model message`, () => {
+for (const name of ['repo', 'mod', 'mod-continue', 'mod-resume', 'mod-observe', 'mod-new', 'mod-tasks', 'mod-deployment', 'mod-deploy', 'mod-submit', 'mod-review', 'mod-approve', 'mod-reject', 'mod-run', 'mod-delivery', 'mod-deliver', 'mod-decline', 'mod-investigate', 'mod-remember', 'mod-memory']) test(`${name} result activates the existing conversation without a fake model message`, () => {
   const plugin = loadBundle(clientPath);
   const captured = capture(plugin);
   const definition = captured.events[0];
@@ -58,7 +62,7 @@ test('plugin contributes activity only and preserves ordinary renderer ownership
   const captured = capture(plugin);
   assert.equal(captured.views.length, 1);
   assert.notEqual(captured.views[0].target, 'chat');
-  assert.equal(captured.events.length, 1);
+  assert.deepEqual(captured.events.map(e => e.kind), [plugin.target, 'repoforge-job-result']);
   assert.deepEqual(Array.from(plugin.inject), ['uiConversation', 'uiSession']);
   assert.equal(Object.keys(captured.providers[0].resolve({ sessionId: 'session-one' })).length, 0);
   assert.deepEqual(captured.activations, [['session-one', plugin.target]]);
@@ -152,4 +156,16 @@ test('published Conversation assembler activates original chat command content w
     assert.equal(finalChat.order.length, 1, 'Do not duplicate the official command card');
     assert.equal(finalChat.nodes.get(finalChat.order[0]).data.outcome.text, done.data.text);
     assert.deepEqual(entries.map(row => row.event.type), ['command/run', 'command/done']);
+    const key = 'rf_' + 'd'.repeat(64);
+    const notice = event(3, 'repoforge/job-result', {key, kind:'success', text:'后台任务完成，可在原会话审阅'});
+    const restored = new conversation.ConversationNodeAssembler(...registries());
+    restored.replaceWindow([...entries, {event:notice}], false);
+    restored.activateTarget('chat');
+    restored.flush();
+    const visible = restored.snapshot('chat');
+    assert.equal(visible.order.length, 2);
+    const card = visible.nodes.get(visible.order[1]);
+    assert.equal(card.kind, 'command');
+    assert.equal(card.data.outcome.text, notice.data.text);
+    assert.equal(card.data.commandId, key);
   });

@@ -7,6 +7,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from scripts.engineering_cognition import (
+    _artifact_contract_rows,
     _fresh_api_augmentation_wiring,
     build_projection,
     project_current,
@@ -18,6 +19,39 @@ from scripts.engineering_cognition import (
 )
 
 REPOSITORY_ROOT = Path(__file__).resolve().parents[2]
+
+
+def test_artifact_projection_preserves_static_factory_defaults_and_upstream_revisions(tmp_path):
+    direct = """def default_artifact_contracts():
+    return [ArtifactContract(
+        artifact_type="example", schema_version="1.0", producer_stage="build",
+        consumer_stages=frozenset({"review"}),
+        required_upstream_artifacts=frozenset({"source"}),
+        required_exact_revision_upstream_artifacts=frozenset({"source"}),
+    )]
+"""
+    cached = """raise AssertionError("the projection must never execute the registry")
+def default_artifact_contracts():
+    return list(_default_contracts())
+def _default_contracts():
+    contract = partial(ArtifactContract, schema_version="1.0")
+    inputs = frozenset({"source"})
+    return (contract(
+        artifact_type="example", producer_stage="build", consumer_stages=frozenset({"review"}),
+        required_upstream_artifacts=inputs, required_exact_revision_upstream_artifacts=inputs,
+    ),)
+"""
+    rows = []
+    for name, source, line in (("direct", direct, 2), ("cached", cached, 7)):
+        root = tmp_path / name
+        registry = root / "src/mod_agent/artifacts/registry.py"
+        registry.parent.mkdir(parents=True)
+        registry.write_text(source, encoding="utf-8")
+        (row,) = _artifact_contract_rows(root)
+        assert row.pop("source_ref") == f"src/mod_agent/artifacts/registry.py:{line}"
+        rows.append(row)
+    assert rows[0] == rows[1]
+    assert rows[1]["required_exact_revision_upstream_artifacts"] == ["source"]
 
 
 def test_fresh_api_wiring_requires_forwarding_not_names_in_comments(tmp_path):
@@ -153,14 +187,22 @@ def test_surface_projection_keeps_mcp_as_two_bounded_surfaces() -> None:
         "/features/{feature_id}/status",
         "/health",
     }
-    assert surfaces["product_cli"]["entry_count"] == 22
-    assert "continue-fresh-patch" in {entry["name"] for entry in surfaces["product_cli"]["entries"]}
-    assert surfaces["product_cli"]["entrypoint_alignment"] == "match"
-    assert surfaces["standard_rag_mcp"]["package_entrypoint"] == "main:main"
+    product_cli = surfaces["product_cli"]
+    product_commands = {entry["name"] for entry in product_cli["entries"]}
+    from argparse import _SubParsersAction
+    from src.mod_agent.cli import build_parser
+
+    subparsers, = (action for action in build_parser()._actions if isinstance(action, _SubParsersAction))
+    assert product_commands == set(subparsers.choices)
+    assert {"plan-request", "run-request", "apply-patch", "continue-fresh-patch",
+            "prepare-sealed-entry-preflight", "resume-retained-task-agent-handoff"} <= product_commands
+    assert product_cli["entry_count"] == len(product_commands)
+    assert product_cli["entrypoint_alignment"] == "match"
+    assert surfaces["standard_rag_mcp"]["package_entrypoint"] == "src.mcp_server.server:main"
     assert surfaces["standard_rag_mcp"]["implementation_entrypoint"] == (
         "src.mcp_server.server:main"
     )
-    assert surfaces["standard_rag_mcp"]["entrypoint_alignment"] == "mismatch"
+    assert surfaces["standard_rag_mcp"]["entrypoint_alignment"] == "match"
     assert surfaces["standard_rag_mcp"]["installed_entry_health"] == "not_inferred"
     assert surfaces["dashboard_pages"]["entry_count"] == 7
 

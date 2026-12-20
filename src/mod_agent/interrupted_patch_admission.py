@@ -14,7 +14,7 @@ def _require(condition, code):
         raise ValueError("INTERRUPTED_PATCH_" + code)
 
 
-def retained_request_from_document(document):
+def retained_request_from_document(document, *, preserve_loop_state=False):
     """Decode the recorded effective request without calling a provider."""
     from src.libs.llm.agent_turn import (
         AgentMessage, AgentResponseFormat, AgentToolDefinition, AgentToolExchange,
@@ -37,7 +37,7 @@ def retained_request_from_document(document):
         raise ValueError("INTERRUPTED_PATCH_REQUEST_SHAPE_INVALID") from exc
     _require(_hash(asdict(request)) == _hash(document) and len(request.messages) >= 2,
              "REQUEST_ROUNDTRIP_MISMATCH")
-    return _without_loop_states(request)
+    return request if preserve_loop_state else _without_loop_states(request)
 
 
 def _read_inputs(journal, store, workspace, original_worker_ref):
@@ -73,9 +73,10 @@ def prepare_retained_generation(feature, evidence, plan, response):
     from src.mod_agent.local_entry import _external_evidence_items, _patch_generation_obligation_projection
     from src.mod_agent.proposal.code_generator import LLMExactPatchGenerator
     obligations = _patch_generation_obligation_projection(feature_spec=feature,
-        implementation=plan, planned_changes=list(plan["proposed_changes"]))
+        implementation=plan, planned_changes=list(plan["proposed_changes"]), evidence_pack=evidence)
     generator = LLMExactPatchGenerator(None)
     prepared = generator.prepare_native_contract(user_request=feature["user_request"],
+        **({"constraint_context": obligations["constraint_context"]} if "constraint_context" in obligations else {}),
         evidence_items=_external_evidence_items(evidence["items"]), binding_registry=plan["binding_registry"],
         constraints=obligations["side_effect_boundaries"], target_behavior=obligations["target_behavior"],
         acceptance_criteria=obligations["acceptance_criteria"], runtime_verification_plan=obligations["runtime_verification_plan"],

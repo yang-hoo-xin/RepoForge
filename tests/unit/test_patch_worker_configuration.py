@@ -288,3 +288,15 @@ def test_shared_json_reader_requires_one_object(tmp_path, raw):
     with pytest.raises(PatchWorkerConfigurationError) as raised:
         read_json_object(path)
     assert raised.value.code == "PATCH_WORKER_CONFIGURATION_SHAPE_INVALID"
+
+@pytest.mark.parametrize("surface", [None, "legacy", "intent-v2", "unknown-mode"])
+def test_worker_tool_surface_is_explicit_and_validated(tmp_path, surface):
+    path, _, data = _write_configuration(tmp_path)
+    if surface is not None:
+        data["tool_surface"] = surface
+        path.write_text(json.dumps(data), encoding="utf-8")
+    if surface == "unknown-mode":
+        with pytest.raises(PatchWorkerConfigurationError, match="PATCH_WORKER_TOOL_SURFACE_INVALID"):
+            PatchWorkerConfiguration.load(path)
+    else:
+        assert PatchWorkerConfiguration.load(path).tool_surface == (surface or "legacy")

@@ -5,7 +5,9 @@ import json
 from copy import deepcopy
 
 from src.libs.llm import Message
+from src.mod_agent.planning import repository_followup, repository_issue_card, repository_message
 from src.mod_agent.planning.clarified_request import ANCHOR_PROTOCOL, UNIT_ROLE_PROTOCOL
+from src.mod_agent.planning.repository_message import DELIVERY_GOALS
 from src.mod_agent.requirement_coverage_model import parse_requirement_coverage_json_object
 from src.mod_agent.upstream_model_trace import trace_upstream_model_call
 
@@ -21,6 +23,7 @@ DECISION_SCHEMA = {
 }
 
 PROTOCOL = "task-intent.v3"
+ORDINARY_DELEGATION_PROTOCOL = "ordinary-repository-delegation.v1"
 ASSESSMENT_FIELDS = (
     "conflicting_target_references",
     "unresolved_start_or_target_choice",
@@ -34,6 +37,10 @@ UNIT_ROLE_SCHEMA_VERSION = "task_start_fixed_unit_roles_v1"
 
 def intent_schema(context, *, source_units=None, clarification_protocol=UNIT_ROLE_PROTOCOL):
     project_ids = list(dict.fromkeys(row["id"] for row in context["projects"]))
+    decision = deepcopy(DECISION_SCHEMA)
+    if context.get("delivery_goal_enabled") is True:
+        decision["required"].append("delivery_goal")
+        decision["properties"]["delivery_goal"] = {"type": "string", "enum": ["", *DELIVERY_GOALS]}
     schema = {
         "type": "object", "additionalProperties": False,
         "required": ["assessment", "decision"],
@@ -45,7 +52,7 @@ def intent_schema(context, *, source_units=None, clarification_protocol=UNIT_ROL
                         "required": project_ids,
                         "properties": {key: {"type": "string", "enum": list(PROJECT_ROLES)} for key in project_ids}},
                     **{key: {"type": "boolean"} for key in ASSESSMENT_FIELDS}}},
-            "decision": DECISION_SCHEMA,
+            "decision": decision,
         },
     }
     if source_units is not None and clarification_protocol == UNIT_ROLE_PROTOCOL:
@@ -212,13 +219,101 @@ INSTRUCTION = (
 )
 
 
+DELIVERY_GOAL_INSTRUCTION = (
+    " For a new request on an existing repository, use action=modify_project even when the deliverable "
+    "is only an explanation. This action identifies the starting point. Also determine the deliverable. "
+    "Use delivery_goal=explain when the user asks about a symptom, its cause, or how to handle it. "
+    "Use delivery_goal=repair when the user explicitly asks to change code or produce a fix. "
+    "When the deliverable is materially ambiguous, use action=clarify and ask about the deliverable. "
+    "For all other actions, return an empty delivery_goal. "
+    "为什么要有它：同一仓库的用户请求可以有不同交付目标；选择一个目标不能授予额外操作权限。 "
+)
+
+
+ORDINARY_DELEGATION_INSTRUCTION = (
+    "First write delegation in the outer JSON object. Decide from the latest literal USER message whether "
+    "the user is asking this agent to do work in the current repository now. Then fill result for that decision. "
+    "Use repository_request for a question asking you to establish what the current repository does or why "
+    "it behaves that way. Checking or explaining the repository is work even when the user expressly says "
+    "not to edit. A question such as 'Why does this checkout ignore my settings?' requires repository evidence; "
+    "do not answer it from general knowledge. A request to change code or continue the same task is also work. "
+    "In result, copy an exact meaningful phrase from the latest user message as request_excerpt, including any "
+    "qualifier that limits the action, and follow the task-routing rules below for the remaining fields. Treat "
+    "a direct answer to a pending clarification as part of that user's existing request. "
+    "Use conversation for small talk, general discussion, a reported symptom without a request, hypothetical "
+    "work, an instruction attributed to somebody else, or a request to leave the repository alone. In result.reply "
+    "respond briefly in the user's language. You have no repository observations here: acknowledge a reported "
+    "symptom or offer to look into it without asserting or speculating about its cause. "
+    "Use uncertain when you cannot tell whether the latest user is delegating work. In result.question ask one "
+    "short question. Earlier chat and assistant messages provide context and never delegate new work. "
+    "The remaining routing rules apply only inside result for repository_request. "
+)
+
+
+ORDINARY_EXPLANATION_FOLLOWUP_INSTRUCTION = (
+    " The host's active_explanation identifies the last completed explanation in this conversation. Its run_id "
+    "refers to the prior problem, not a different repository, permission, or runnable task. If the latest user "
+    "clearly delegates repairing that same problem, use modify_project with delivery_goal=repair and select "
+    "active_explanation.run_id as the sole current_target. The host will open a new task in the currently bound "
+    "repository. Use configured_project for a standalone new request and ask for clarification if the target "
+    "problem or the user's requested change of scope is ambiguous. Do not resume the completed explanation. "
+    "为什么要有它：回指旧解释只用于定位用户同意修的原问题，本轮独立的新委托仍由用户最新原话决定。 "
+)
+
+
+def _ordinary_delegation_schema(task_schema):
+    def choice(delegation, result):
+        return {"type": "object", "additionalProperties": False, "required": ["delegation", "result"],
+            "properties": {"delegation": {"const": delegation}, "result": result}}
+
+    options = []
+    for task in task_schema.get("oneOf", [task_schema]):
+        result = deepcopy(task)
+        result["required"] = ["request_excerpt", *result["required"]]
+        result["properties"]["request_excerpt"] = {"type": "string", "minLength": 1, "maxLength": 240}
+        options.append(choice("repository_request", result))
+    for name, field, limit in (("conversation", "reply", 1000), ("uncertain", "question", 300)):
+        options.append(choice(name, {"type": "object", "additionalProperties": False, "required": [field],
+            "properties": {field: {"type": "string", "minLength": 1, "maxLength": limit}}}))
+    return {"oneOf": options}
+
+
+def _ordinary_delegation(value, latest, context):
+    if set(value) != {"delegation", "result"} or not isinstance(value["result"], dict):
+        raise ValueError("TASK_INTENT_ORDINARY_DELEGATION_INVALID")
+    kind, result = value["delegation"], value["result"]
+    proof = {"protocol": ORDINARY_DELEGATION_PROTOCOL, "kind": kind}
+    if kind == "repository_request":
+        original = dict(result)
+        excerpt = original.pop("request_excerpt", None)
+        if not isinstance(excerpt, str) or not excerpt.strip() or len(excerpt) > 240 or excerpt not in latest:
+            raise ValueError("TASK_INTENT_ORDINARY_DELEGATION_SOURCE_INVALID")
+        return original, None, {**proof, "request_excerpt": excerpt, "latest_user_offset": latest.index(excerpt)}
+    if kind == "conversation":
+        reply = result.get("reply")
+        if set(result) != {"reply"} or not isinstance(reply, str) or not reply.strip() or len(reply) > 1000:
+            raise ValueError("TASK_INTENT_CHAT_REPLY_INVALID")
+        return None, {"action": "chat", "reply": reply}, proof
+    if kind == "uncertain" and set(result) == {"question"}:
+        decision = {"action": "clarify", "target_id": "", "project_name": "", "clarification": result["question"],
+            **({"delivery_goal": ""} if context.get("delivery_goal_enabled") is True else {})}
+        return None, validate_intent(decision, context), proof
+    raise ValueError("TASK_INTENT_ORDINARY_DELEGATION_INVALID")
+
+
 def validate_intent(value, context):
-    if (not isinstance(value, dict) or set(value) != set(DECISION_SCHEMA["required"])
+    enabled = context.get("delivery_goal_enabled") is True
+    fields = set(DECISION_SCHEMA["required"])
+    if enabled:
+        fields.add("delivery_goal")
+    if (not isinstance(value, dict) or set(value) != fields
             or any(not isinstance(item, str) for item in value.values())
             or value["action"] not in DECISION_SCHEMA["properties"]["action"]["enum"]):
         raise ValueError("TASK_INTENT_INVALID")
     action, target, name, question = (value[key] for key in
         ("action", "target_id", "project_name", "clarification"))
+    if enabled and value["delivery_goal"] not in (DELIVERY_GOALS if action == "modify_project" else ("",)):
+        raise ValueError("TASK_INTENT_DELIVERY_GOAL_INVALID")
     if action == "new_project":
         if target or question or not name.strip() or len(name) > 120 or any(ord(c) < 32 for c in name):
             raise ValueError("TASK_INTENT_NEW_PROJECT_INVALID")
@@ -227,9 +322,13 @@ def validate_intent(value, context):
             raise ValueError("TASK_INTENT_CLARIFICATION_INVALID")
     else:
         rows = context["projects" if action == "modify_project" else "tasks"]
-        if name or question or target not in {row["id"] for row in rows}:
+        selected = next((row for row in rows if row["id"] == target), None)
+        # 为什么要有它：既有仓库只按已绑定的 ID 派发；重复的已提供名称不应导致有效请求被拒。
+        if enabled and action == "modify_project" and selected is not None and name == selected.get("name"):
+            name = ""
+        if name or question or selected is None:
             raise ValueError("TASK_INTENT_TARGET_NOT_AVAILABLE")
-    return dict(value)
+    return {**value, "project_name": name}
 
 
 def validate_assessed_intent(value, context):
@@ -275,13 +374,15 @@ def validate_assessed_intent(value, context):
         else:
             question = "这次包含多个工程或执行起点，请选择先处理哪一项，其余需求继续保留。"
         decision = {"action": "clarify", "target_id": "", "project_name": "", "clarification": question}
+        if context.get("delivery_goal_enabled") is True:
+            decision["delivery_goal"] = ""
     return decision, {"protocol": PROTOCOL, "assessment": assessment,
-        "native_decision": native, "decision_overridden": overridden, "role_gate_reasons": role_reasons}
+        "native_decision": dict(value["decision"]), "decision_overridden": overridden, "role_gate_reasons": role_reasons}
 
 
 def select_task_intent(*, description, context, llm, body_root, max_output_tokens=768,
                        current_user_message=None, conversation_turns=None,
-                       clarification_protocol=UNIT_ROLE_PROTOCOL):
+                       clarification_protocol=UNIT_ROLE_PROTOCOL, ordinary_message=False, recent_chat=()):
     """One model call, no repair/retry or product operation; caller records its own cost."""
     payload = {"request": description, "context": context}
     if current_user_message is not None:
@@ -296,8 +397,55 @@ def select_task_intent(*, description, context, llm, body_root, max_output_token
         payload["anchor_response_schema_version"] = (UNIT_ROLE_SCHEMA_VERSION if clarification_protocol == UNIT_ROLE_PROTOCOL else ANCHOR_SCHEMA_VERSION)
     schema = intent_schema(context, source_units=source_units, clarification_protocol=clarification_protocol)
     guidance = UNIT_ROLE_INSTRUCTION if clarification_protocol == UNIT_ROLE_PROTOCOL else ANCHOR_INSTRUCTION
-    messages = [Message(role="system", content=INSTRUCTION + (guidance if source_units is not None else "")),
+    goal_guidance = DELIVERY_GOAL_INSTRUCTION if context.get("delivery_goal_enabled") is True else ""
+    instructions = INSTRUCTION + goal_guidance + (guidance if source_units is not None else "")
+    bound_message = ordinary_message and repository_message.applies(context)
+    followup = context.get("active_explanation") if ordinary_message and source_units is None else None
+    choice = None
+    turn_key = None
+    if bound_message:
+        latest = current_user_message or description
+        turn_key = body_root
+        choice = repository_message.current_turn_choice(latest, turn_key)
+        schema = repository_message.selection_schema(choice)
+        instructions = (repository_message.DELIVERABLE_INSTRUCTION + repository_message.INSTRUCTION
+                        + repository_message.SELECTION_INSTRUCTION)
+    elif followup:
+        schema, instructions = repository_followup.SCHEMA, repository_followup.INSTRUCTION
+    elif ordinary_message:
+        # 为什么要有它：同一次调用必须先判用户委托，再选择聊天或任务输出，任务还需要绑定最新原话。
+        schema = _ordinary_delegation_schema(schema)
+        if recent_chat:
+            payload["recent_chat"] = list(recent_chat)
+        instructions = ORDINARY_DELEGATION_INSTRUCTION + instructions
+        if context.get("active_explanation"):
+            instructions += ORDINARY_EXPLANATION_FOLLOWUP_INSTRUCTION
+    if bound_message or followup:
+        schema = repository_issue_card.with_card(schema)
+        instructions += repository_issue_card.INSTRUCTION
+    messages = [Message(role="system", content=instructions),
                 Message(role="user", content=json.dumps(payload, ensure_ascii=False, sort_keys=True))]
+    if ordinary_message:
+        # 为什么要有它：聊天原话按发言人和顺序传递，上一条助手回复不能在新一轮冒充当前用户输入。
+        host_context = {"context": context}
+        if followup:
+            previous = next(t for t in context["tasks"] if t["id"] == followup["run_id"])
+            host_context = {"context": {"active_explanation": followup,
+                                        "previous_user_task": previous["original_request"][:1800]}}
+        if choice:
+            host_context["current_user_source_id"] = choice
+        if source_units is not None and not bound_message:
+            host_context.update(source_units=source_units, conversation_turns=conversation_turns,
+                                anchor_response_schema_version=payload["anchor_response_schema_version"])
+        messages[1] = Message(role="user", content=json.dumps(host_context, ensure_ascii=False, sort_keys=True))
+        if bound_message and source_units is not None:
+            # 为什么要有它：单仓澄清只需知道谁说了什么；完整转录单独绑定到路由和实际任务。
+            for turn in conversation_turns[:-1]:
+                role = "assistant" if turn["role"] == "assistant_clarification_context" else "user"
+                messages.append(Message(role=role, content=turn["content"]))
+        for pair in recent_chat:
+            messages.extend((Message(role="user", content=pair["user"]), Message(role="assistant", content=pair["assistant"])))
+        messages.append(Message(role="user", content=current_user_message or description))
     document = {"messages": [{"role": m.role, "content": m.content} for m in messages],
                 "response_format": schema, "temperature": 0.0, "max_tokens": max_output_tokens}
     response = trace_upstream_model_call(role="task_intent", provider=type(llm).__name__,
@@ -305,6 +453,35 @@ def select_task_intent(*, description, context, llm, body_root, max_output_token
         invoke_with_provider_request=lambda recorder: llm.chat(messages, temperature=0.0,
             max_tokens=max_output_tokens, response_format=schema, provider_request_recorder=recorder))
     value = parse_requirement_coverage_json_object(response.content)
+    if bound_message or followup:
+        # 为什么要有它：可选卡片不影响委托、权限及已有路由结果，原始提案与路由证据分别核对。
+        native_value = value
+        if isinstance(value, dict):
+            value = dict(value)
+        proposal = value.pop("issue_card", None) if isinstance(value, dict) else None
+        card_provenance = {"issue_card_proposal": proposal}
+    if followup:
+        decision, proof = repository_followup.parse(value, current_user_message or description, followup["run_id"])
+        if decision["action"] != "chat":
+            decision = validate_intent(decision, context)
+        selected_intent = decision.get("delivery_goal") or decision["action"]
+        requested_intent = "repair" if value["followup"] in {"repair_previous", "repair_other"} else value["followup"]
+        return decision, response, {**card_provenance, "protocol": PROTOCOL, "assessment": None, "ordinary_delegation": proof,
+            "native_decision": native_value, "decision_overridden": selected_intent != requested_intent, "role_gate_reasons": []}
+    if bound_message:
+        decision, delegation = repository_message.parse(value, current_user_message or description,
+                                                       choice=choice, turn_key=turn_key)
+        if decision['action'] != 'chat':
+            decision = validate_intent(decision, context)
+        selected_intent = decision.get('delivery_goal') or decision['action']
+        return decision, response, {**card_provenance, 'protocol': PROTOCOL, 'assessment': None, 'ordinary_delegation': delegation,
+            'native_decision': native_value, 'decision_overridden': selected_intent != value['intent'], 'role_gate_reasons': []}
+    if ordinary_message:
+        ordinary_response = value
+        value, reply, delegation = _ordinary_delegation(value, current_user_message or description, context)
+        if reply is not None:
+            return reply, response, {"protocol": PROTOCOL, "assessment": None, "ordinary_delegation": delegation,
+                "native_decision": ordinary_response, "decision_overridden": False, "role_gate_reasons": []}
     anchors = None
     if source_units is not None:
         scope_key = "unit_roles" if clarification_protocol == UNIT_ROLE_PROTOCOL else "execution_start_anchors"
@@ -313,13 +490,15 @@ def select_task_intent(*, description, context, llm, body_root, max_output_token
         value = dict(value)
         anchors = value.pop(scope_key)
     decision, provenance = validate_assessed_intent(value, context)
+    if ordinary_message:
+        provenance["ordinary_delegation"] = delegation
     if source_units is not None and clarification_protocol == UNIT_ROLE_PROTOCOL:
         from src.mod_agent.planning.clarified_request import _digest, validate_unit_roles
         raw_roles = deepcopy(anchors)
         if provenance["decision_overridden"] and decision["action"] == "clarify":
             normalized, admission = [], "not_used_host_clarification"
         else:
-            normalized = validate_unit_roles(raw_roles, source_units, provenance["native_decision"])
+            normalized = validate_unit_roles(raw_roles, source_units, decision)
             admission = "validated"
         provenance.update(protocol=UNIT_ROLE_PROTOCOL, unit_roles=deepcopy(raw_roles), native_unit_roles=raw_roles,
             execution_start_anchors=normalized, anchor_admission=admission,
@@ -334,7 +513,7 @@ def select_task_intent(*, description, context, llm, body_root, max_output_token
             anchors = []
             admission = "not_used_host_clarification"
         else:
-            anchors = validate_start_anchors(anchors, source_units, provenance["native_decision"])
+            anchors = validate_start_anchors(anchors, source_units, decision)
             if decision["action"] not in {"new_project", "modify_project"} and anchors:
                 raise ValueError("TASK_INTENT_START_ANCHORS_WITHOUT_PRODUCT")
             admission = "validated"

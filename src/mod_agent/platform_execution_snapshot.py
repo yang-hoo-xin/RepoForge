@@ -243,7 +243,8 @@ class FrozenExecution:
         """Bind the original run-request's configuration paths, without rewriting them."""
         external = {row["path"]: row for row in self.document["external_refs"] if row["role"] == "bound_input"}
         for field in ("settings", "patch_worker_config", "stage_model_call_limits", "execution_config", "recovery_config",
-                      "game_folder_build_binding", "external_patch_profile", "dependency_api_config", "knowledge_evidence_config"):
+                      "game_folder_build_binding", "external_patch_profile", "dependency_api_config", "knowledge_evidence_config",
+                      "repository_profile", "task_agent_experience_config"):
             value = getattr(parsed, field, None)
             if not value:
                 continue
@@ -301,6 +302,10 @@ class FrozenExecution:
         self.verify_loaded_modules()
         _ACTIVE = self
         sys.addaudithook(self.audit)
+        # 为什么要有它：可信父进程给出的共享构建额度须在正常CLI启动编译器前生效，不改编译器或验收语义。
+        if os.environ.get("REPOFORGE_BUILD_BUDGET_REF"):
+            from src.mod_agent.build.execution_budget import install_build_budget_from_environment
+            install_build_budget_from_environment()
 
     def check(self):
         try:

@@ -54,6 +54,8 @@ def route_after_patch_proposal(state: ModAgentState) -> str:
 
     if state["blockers"]:
         return "blocked"
+    if state["current_stage"] == "explained":
+        return "explained"
     pending = state["runtime_summary"].get("patch_upstream_pending")
     if isinstance(pending, Mapping) and pending.get("source_plan_hash") == state["artifact_hashes"].get("implementation_plan"):
         return "upstream"

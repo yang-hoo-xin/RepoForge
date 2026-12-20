@@ -1,35 +1,37 @@
 """Workflow primitives for RepoForge."""
 
-from .checkpointing import (
-    CheckpointPolicy,
-    ResumeReport,
-    WorkflowCheckpoint,
-    WorkflowCheckpointStore,
-    resumed_state_from_decision,
-)
-from .interrupts import InterruptRequest, ResumeDecision, ResumePayload, ResumeValidator
-from .nodes import (
-    NODE_ARTIFACT_MAP,
-    NODE_STAGE_MAP,
-    StubNodeResult,
-    StubNodeRunner,
-    TraceEvent,
-)
-from .state import (
-    ArtifactRefMap,
-    ExecutionPath,
-    ModAgentState,
-    RiskLevel,
-    StageName,
-    StateOwnershipPolicy,
-    create_initial_state,
-)
-from .verification_only import (
-    VERIFICATION_ONLY_INPUT_EXECUTION_MODE,
-    VerificationOnlyContinuationInput,
-    VerificationOnlyRuntimeTerminalInput,
-    preflight_verification_only_continuation,
-)
+from .._exports import lazy_exports as _lazy_exports
+
+
+# 为什么要有它：计划、状态和 CLI 帮助不需要加载检查点、LangGraph 执行器和所有节点。
+__all__, __getattr__, __dir__ = _lazy_exports(globals(), {
+    "ArtifactRefMap": "state",
+    "CheckpointPolicy": "checkpointing",
+    "ExecutionPath": "state",
+    "InterruptRequest": "interrupts",
+    "ModAgentState": "state",
+    "NODE_ARTIFACT_MAP": "nodes",
+    "NODE_STAGE_MAP": "nodes",
+    "RiskLevel": "state",
+    "ResumeDecision": "interrupts",
+    "ResumePayload": "interrupts",
+    "ResumeReport": "checkpointing",
+    "ResumeValidator": "interrupts",
+    "StageName": "state",
+    "StateOwnershipPolicy": "state",
+    "StubNodeResult": "nodes",
+    "StubNodeRunner": "nodes",
+    "TraceEvent": "nodes",
+    "VERIFICATION_ONLY_INPUT_EXECUTION_MODE": "verification_only",
+    "VerificationOnlyContinuationInput": "verification_only",
+    "VerificationOnlyRuntimeTerminalInput": "verification_only",
+    "WorkflowCheckpoint": "checkpointing",
+    "WorkflowCheckpointStore": "checkpointing",
+    "create_initial_state": "state",
+    "resumed_state_from_decision": "checkpointing",
+    "preflight_verification_only_continuation": "verification_only",
+})
+__all__.insert(__all__.index("create_initial_state"), "build_graph")
 
 
 def build_graph(*args, **kwargs):
@@ -38,33 +40,3 @@ def build_graph(*args, **kwargs):
     from .graph import build_graph as _build_graph
 
     return _build_graph(*args, **kwargs)
-
-
-__all__ = [
-    "ArtifactRefMap",
-    "CheckpointPolicy",
-    "ExecutionPath",
-    "InterruptRequest",
-    "ModAgentState",
-    "NODE_ARTIFACT_MAP",
-    "NODE_STAGE_MAP",
-    "RiskLevel",
-    "ResumeDecision",
-    "ResumePayload",
-    "ResumeReport",
-    "ResumeValidator",
-    "StageName",
-    "StateOwnershipPolicy",
-    "StubNodeResult",
-    "StubNodeRunner",
-    "TraceEvent",
-    "VERIFICATION_ONLY_INPUT_EXECUTION_MODE",
-    "VerificationOnlyContinuationInput",
-    "VerificationOnlyRuntimeTerminalInput",
-    "WorkflowCheckpoint",
-    "WorkflowCheckpointStore",
-    "build_graph",
-    "create_initial_state",
-    "resumed_state_from_decision",
-    "preflight_verification_only_continuation",
-]

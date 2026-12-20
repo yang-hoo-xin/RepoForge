@@ -25,6 +25,15 @@ def test_entry_keeps_exact_nuget_and_error_aliases():
     assert str(errors.LocalEntryError("same code")) == "same code"
 
 
+def test_low_volume_headroom_prevents_new_sdk_process(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    monkeypatch.setenv("REPOFORGE_SDK_MIN_FREE_BYTES", "4096")
+    monkeypatch.setattr(nuget.shutil, "disk_usage", lambda p: SimpleNamespace(free=4095))
+    with pytest.raises(OSError, match="SDK_STAGE_SPACE_INSUFFICIENT"):
+        nuget._run_nuget_isolated_build(SimpleNamespace(packages_path=tmp_path/"new"),
+                                        command_runner=lambda *_a, **_k: pytest.fail("SDK must not start"))
+
+
 def test_build_owner_cold_import_does_not_load_entry_or_workflow():
     result = subprocess.run([sys.executable, "-B", "-c",
         "import sys; import src.mod_agent.build.nuget; "

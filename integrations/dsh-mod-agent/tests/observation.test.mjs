@@ -1,7 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtemp, mkdir, writeFile, readFile } from 'node:fs/promises';
-import { join, resolve } from 'node:path';
+import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { tmpdir } from 'node:os';
 import { createHash } from 'node:crypto';
 import { apply, observationReply, validateConfig } from '../index.mjs';
@@ -21,7 +22,8 @@ test('same-session page observation reaches original exchange through Python; un
   request.request_sha256 = createHash('sha256').update(JSON.stringify(canonical(request))).digest('hex');
   await writeFile(join(directory, 'operator_test.request.json'), JSON.stringify({ event: 'GTFO_OPERATOR_COMPLETION_REQUIRED', request }));
   const config = validateConfig({ pythonExecutable: process.env.MOD_AGENT_PYTHON,
-    repositoryRoot: resolve('.'), artifactStoreRoot: root, featureId: 'feature_test', observationDirectory: directory });
+    repositoryRoot: fileURLToPath(new URL('../../..', import.meta.url)),
+    artifactStoreRoot: root, featureId: 'feature_test', observationDirectory: directory });
   const commands = [];
   apply({ commands: { register: item => commands.push(item) }, on() {} }, config);
   const command = commands.find(item => item.name === 'mod-observe');

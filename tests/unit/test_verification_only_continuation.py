@@ -5123,12 +5123,14 @@ def test_seven_shape_public_operation_matrix_uses_exact_typed_chain(
             ):
                 runtime_output_root = run_root.parent / "attempt-output"
                 runtime_output_root.mkdir()
+        # 为什么要有它：已接受的恢复沿用上面替换的部署工厂，直接注入普通回调会被来源校验拒绝。
+        recovery = isinstance(preflight.envelope.attempt_policy, AcceptedResumeRecoveryAttemptV1)
         result = resume_local_runtime(
             run_root=run_root,
             artifact_store_root=store.root,
             verification_operation=preflight.envelope,
             expected_approval_identity_hash=preflight.approval_identity_hash,
-            runtime_evidence_factory=counting_runtime_factory,
+            runtime_evidence_factory=None if recovery else counting_runtime_factory,
             runtime_output_root=runtime_output_root,
             settings_path=run_root / "runtime.yaml",
         )

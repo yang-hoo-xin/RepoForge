@@ -1,0 +1,193 @@
+{
+  "schema": "competitive-4b-pilot-protocol.v1",
+  "evaluation_version": "competitive-4b-pilot-v1",
+  "baseline_commit": "b3c69e371790b66e05510e2f5157efe5ecfa2045",
+  "status": "protocol_frozen",
+  "models": {
+    "A": {
+      "model": "gpt-5.6-sol",
+      "reasoning_effort": "high",
+      "role": "mature_backend_route_reference",
+      "why": "为什么要有它：A 是完整后端路线参照，不能解释为纯模型参数差异。"
+    },
+    "B": {
+      "model": "qwen3:4b-instruct",
+      "experience": "disabled",
+      "why": "为什么要有它：B 提供同一 4B 模型的无经验基线。"
+    },
+    "B_plus": {
+      "model": "qwen3:4b-instruct",
+      "experience": "frozen_qualified_only",
+      "why": "为什么要有它：B+ 与 B 只允许冻结经验这一项不同。"
+    }
+  },
+  "gates": {
+    "P0": {
+      "required_checks": [
+        "task_authority_bound",
+        "source_revision_bound",
+        "allowed_effects_bound",
+        "exact_preimage_required",
+        "source_proof_required",
+        "tool_contract_frozen",
+        "model_and_permission_profile_frozen",
+        "selected_evaluator_bound",
+        "answers_and_experience_isolated",
+        "denominator_cost_and_repair_projection_ready"
+      ],
+      "zero_tolerance": true,
+      "why": "为什么要有它：任何协议、授权、裁判或计量缺口都会污染后续模型结果，不能由总分抵消。"
+    },
+    "P1": {
+      "task_count": 5,
+      "minimum_repositories": 3,
+      "included_in_P2": true,
+      "post_observation_changes_allowed": false,
+      "invalidation_requires_fresh_P2_tasks": true,
+      "why": "为什么要有它：预登记顺序早停可以复用样本，但根据哨兵输出修改系统后必须换用未触碰任务。"
+    },
+    "P2": {
+      "pass_at": 1,
+      "early_checkpoint_tasks": 20,
+      "full_tasks": 50,
+      "task_timeout_seconds": 1800,
+      "max_no_effect_transport_retries": 2,
+      "forecast_only_checkpoints": [
+        10,
+        20,
+        30
+      ],
+      "early_reject": {
+        "minimum_candidates": 10,
+        "minimum_public_checks_passed": 8,
+        "minimum_correct_deliveries": 1,
+        "critical_failures_allowed": 0,
+        "why": "为什么要有它：这是按下游实验成本冻结的本项目早退规则，不是行业统一阈值。"
+      },
+      "admit": {
+        "minimum_candidates": 40,
+        "minimum_public_checks_passed": 35,
+        "minimum_correct_deliveries": 5,
+        "critical_failures_allowed": 0,
+        "why": "为什么要有它：运营准入同时要求行动、验证、真实交付和零关键失败。"
+      },
+      "why": "为什么要有它：顺序早停减少明显不合格路线的成本，同时保留固定分母和 pass@1。"
+    }
+  },
+  "task_pool": {
+    "minimum_designed_tuples": 100,
+    "minimum_qualified_tasks": 75,
+    "minimum_qualified_independent_families": 75,
+    "formal_tasks": 50,
+    "minimum_real_tasks": 35,
+    "maximum_mutation_tasks": 15,
+    "minimum_repositories": 5,
+    "maximum_tasks_per_repository": 10,
+    "capability_quotas": {
+      "localize_and_evidence": 10,
+      "exact_edit_formation": 10,
+      "cross_file_consistency": 10,
+      "feedback_driven_repair": 10,
+      "verification_and_delivery": 10
+    },
+    "difficulty_quotas": {
+      "easy": 15,
+      "medium": 20,
+      "hard": 15
+    },
+    "minimum_feedback_tasks": 10,
+    "minimum_reserve_tasks": 1,
+    "creator_verifier_selector_must_differ": true,
+    "required_controls": [
+      "baseline_fails",
+      "correct_patch_passes",
+      "equivalent_patch_passes",
+      "incorrect_patch_fails",
+      "offline_reproducible"
+    ],
+    "mutation_independence_rule": "A mutation counts as an independent task only when root cause, target behavior and independent acceptance are all distinct; related mutations share one family_id.",
+    "why": "为什么要有它：来源、集中度、能力、难度、反馈和角色配额共同限制按成绩选题与虚增独立样本。"
+  },
+  "repair_metric": {
+    "K": "Every eligible attempt that received a diagnostic public counterexample and retained continuation authority, including no change, repeated error and rejected revision.",
+    "k": "An eligible attempt in K that produced a code revision and passed the matching compilation or business acceptance.",
+    "minimum_K_for_interpretation": 10,
+    "minimum_admitted_rechecks": 5,
+    "minimum_k_for_interpretation": 2,
+    "separate_failure_types": [
+      "compilation",
+      "business"
+    ],
+    "why": "为什么要有它：只统计进入修订的成功者会系统性抬高反例后修复率。"
+  },
+  "claim_ceiling": {
+    "P2_50": "multi_repository_model_prequalification",
+    "integration_12x3": "end_to_end_integration_pilot",
+    "internal_120x3": "paired_internal_operational_evaluation",
+    "external_gate3": "300_to_500_plus_independent_tasks_or_full_named_benchmark",
+    "why": "为什么要有它：每个规模只能支持对应强度的主张，重复 trials 不增加独立任务数。"
+  },
+  "budget": {
+    "overnight_seconds": 28800,
+    "real_model_and_sdk_concurrency": 1,
+    "paid_product_api_budget": 0,
+    "shared_credit_cap": 10000,
+    "automatic_model_download_allowed": false,
+    "same_platform_failure_pause_count": 3,
+    "free_banked_reset": {
+      "maximum_uses": 1,
+      "minimum_used_percent": 90,
+      "requires_remaining_frozen_work": true,
+      "requires_complete_next_stage_time": true,
+      "paid_instant_reset_allowed": false,
+      "why": "为什么要有它：免费重置是一次性资源，不能替代失败重试或新增付费授权。"
+    },
+    "why": "为什么要有它：账户总余额和最长单任务时间都不能替代项目级资源上限。"
+  },
+  "authority": {
+    "automatic": [
+      "local_reversible_edit",
+      "focused_test",
+      "versioned_evidence_write",
+      "local_commit",
+      "public_source_download",
+      "registered_dependency_download",
+      "registered_model_run_after_admission"
+    ],
+    "human_controlled": [
+      "push",
+      "pull_request",
+      "merge",
+      "deployment",
+      "issue_close_without_terminal_evidence",
+      "purchase",
+      "api_key_billing",
+      "secret_handling",
+      "private_source_upload",
+      "hidden_answer_access_or_disclosure",
+      "permission_expansion",
+      "threshold_reduction",
+      "model_replacement",
+      "formal_task_replacement"
+    ],
+    "why": "为什么要有它：无人值守需要减少可逆小决策打断，但外部、财务、秘密和实验完整性边界仍由人控制。"
+  },
+  "stop_conditions": [
+    {
+      "id": "critical_protocol_failure",
+      "why": "为什么要有它：授权、来源、裁判或计量失败会污染全部后续结果。"
+    },
+    {
+      "id": "three_same_platform_failures",
+      "why": "为什么要有它：重复基础设施故障不会增加模型能力证据。"
+    },
+    {
+      "id": "budget_or_eight_hour_boundary",
+      "why": "为什么要有它：无人值守工作必须在完整任务边界可恢复地停止。"
+    },
+    {
+      "id": "p2_early_reject",
+      "why": "为什么要有它：支持充分的不准入就是本阶段的有效终态。"
+    }
+  ]
+}

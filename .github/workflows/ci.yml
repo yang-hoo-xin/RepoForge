@@ -35,8 +35,93 @@ jobs:
           sudo apt-get install --yes --no-install-recommends ripgrep
           rg --version
 
+      - name: Install .NET 8 SDK for the v0.1 normal-entry demonstration
+        uses: actions/setup-dotnet@a98b56852c35b8e3190ac28c8c2271da59106c68 # v6.0.0
+        with:
+          dotnet-version: "8.0.100"
+
       - name: Ruff fatal errors
         run: uv run --frozen ruff check --select E9,F63,F7 src tests scripts main.py
+
+      # 为什么要有它：公开检出没有开发机上的运行记录，仓库会话也需要验证真实的前后端调用。
+      - name: Install Node for repository conversations
+        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: "24"
+          package-manager-cache: false
+
+      - name: Check repository chat, tools and the Python bridge
+        run: |
+          uv run --frozen pytest -q -o addopts= tests/integration/test_repository_chat_pilot.py tests/integration/test_intent_tool_surface.py tests/unit/test_tool_selection_evaluation.py tests/unit/test_intent_tools.py
+          export MOD_AGENT_PYTHON="$GITHUB_WORKSPACE/.venv/bin/python"
+          cd integrations/dsh-mod-agent
+          node --test --test-concurrency=2 tests/*.test.mjs
+
+      # 为什么要有它：静态查询漏契约、延迟导入丢接口和恢复时的授权回归应在耗时的集成验证前暴露。
+      - name: Artifact projections, public imports and recovery contracts
+        run: >-
+          uv run --frozen pytest -n 2 -q -o addopts=
+          --junitxml=${{ runner.temp }}/ci-results/contracts.xml
+          tests/unit/test_artifact_contract_projection.py
+          tests/unit/test_task_completion.py
+          tests/unit/test_swebench_proof.py
+          tests/unit/test_swebench_proof_runner.py
+          tests/unit/test_swebench_progress.py
+          tests/unit/test_swebench_effects.py
+          tests/unit/test_task_agent_loop.py
+          tests/unit/test_swebench_solver.py
+          tests/unit/test_swebench_snapshot_handoff.py
+          tests/unit/test_swebench_review.py
+          tests/unit/test_engineering_cognition.py
+          tests/unit/test_public_exports.py
+          tests/unit/test_cli_unicode_output.py
+          tests/unit/test_verification_only_continuation.py::test_seven_shape_public_operation_matrix_uses_exact_typed_chain
+          tests/unit/test_retained_runtime_recovery.py
+
+      # 为什么要有它：持续任务、暂停恢复与测试临时根不能只靠本机临时验证；这些受控检查不计真实自主成绩。
+      # 为什么要有它：独立验收、真实交付回执和运行结果的正常入口回归需随改动执行，受控通过不计模型成绩。
+      - name: Continuous repository task and strategy contracts
+        run: >-
+          uv run --frozen pytest -n 2 -q -o addopts=
+          --junitxml=${{ runner.temp }}/ci-results/continuous-repair.xml
+          tests/unit/test_task_agent_v2_state.py
+          tests/unit/test_task_agent_v2_admission.py
+          tests/unit/test_task_agent_v2_binding_feedback.py
+          tests/unit/test_task_agent_v2_source_paging.py
+          tests/unit/test_task_agent_v2_context.py
+          tests/unit/test_task_agent_v2_working_state.py
+          tests/unit/test_task_agent_v2_semantic_state.py
+          tests/unit/test_semantic_context_projection.py
+          tests/unit/test_semantic_work_state_tools.py
+          tests/unit/test_semantic_work_state_product_entry.py
+          tests/unit/test_task_agent_v2_handoff.py
+          tests/unit/test_task_agent_v2_product_entry.py
+          tests/unit/test_task_agent_v2_recovery.py
+          tests/unit/test_task_agent_v2_delivery.py
+          tests/unit/test_task_agent_v2_experiment_tools.py
+          tests/unit/test_task_agent_v2_experiments.py
+          tests/unit/test_task_agent_v2_experience.py
+          tests/unit/test_strategy_native_export.py::test_unknown_learning_response_is_not_reclassified_as_known_zero_usage
+          tests/unit/test_strategy_experience.py
+          tests/unit/test_strategy_learning_request.py
+          tests/unit/test_learning_calibration.py
+          tests/unit/test_strategy_process_context.py
+          tests/unit/test_continuous_repair_product_entry.py
+          tests/unit/test_continuous_repair_controller.py
+          tests/unit/test_process_trajectory.py
+          tests/unit/test_extract_strategy_experience.py
+          tests/unit/test_repository_declared_skips.py
+          tests/unit/test_repository_product_pilot.py
+          tests/unit/test_repository_independent_acceptance.py
+          tests/unit/test_run_outcome_finalization.py
+          tests/unit/test_run_evidence_query.py
+          tests/unit/test_independent_evaluation_cost_query.py
+          tests/unit/test_independent_evaluation_costs.py
+          tests/unit/test_native_outcome_projection.py
+          tests/unit/test_test_temp_paths.py
+          tests/unit/test_navigation_experiment_admission.py
+          tests/unit/test_navigation_task_run_entry.py
+          tests/unit/test_task_agent_v2_stagnation_recovery.py
 
       # 为什么要有它：缺项和失败不能变成评测成绩，真实临时文件的治理边界需要在每次变更后回归。
       - name: Offline governance scenario gate
@@ -151,6 +236,9 @@ jobs:
           tests/unit/test_interrupted_patch_admission.py
           tests/unit/test_interrupted_product_graph.py
           tests/unit/test_interrupted_patch_entry.py
+          tests/unit/test_fresh_planning_continuation.py
+          tests/unit/test_csharp_repository_backend.py
+          tests/unit/test_v0_1_demo.py
           tests/unit/test_tool_effects.py
           tests/unit/test_request_identifier_retrieval.py
           tests/unit/test_rg_live_multiword_identifiers.py
@@ -179,12 +267,46 @@ jobs:
           scripts/service_load/test_service_load.py
           scripts/service_load/test_resources.py
 
+      - name: v0.1 deterministic normal-entry demonstration
+        run: >-
+          uv run --frozen python -m scripts.run_v0_1_demo
+          --output "${{ runner.temp }}/v0-1-demo"
+          --require-clean
+
+      - name: Retain v0.1 normal-entry evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: v0-1-demo-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/v0-1-demo
+          if-no-files-found: warn
+          retention-days: 30
+
+      - name: Build and verify v0.1 distributions
+        run: |
+          uv build --out-dir "${{ runner.temp }}/dist"
+          uv run --frozen python -m scripts.verify_v0_1_distribution --dist-dir "${{ runner.temp }}/dist" --expected-version 0.1.0 --output "${{ runner.temp }}/dist-verification.json"
+
+      - name: Retain v0.1 distributions
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: v0-1-dist-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/dist
+            ${{ runner.temp }}/dist-verification.json
+          if-no-files-found: warn
+          retention-days: 30
+
       # 为什么要有它：服务层边界与测量脚本进入同一质量检查；失败后的逐项结果也需保留，不能只依赖邮件通知。
       - name: Retain checkpoint test results
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: checkpoint-${{ github.run_id }}-${{ github.run_attempt }}
-          path: ${{ runner.temp }}/ci-results/checkpoint.xml
+          path: |
+            ${{ runner.temp }}/ci-results/contracts.xml
+            ${{ runner.temp }}/ci-results/checkpoint.xml
+            ${{ runner.temp }}/ci-results/continuous-repair.xml
           if-no-files-found: warn
           retention-days: 30

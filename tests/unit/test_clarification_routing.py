@@ -96,6 +96,88 @@ def test_turn_reuse_changed_input_rejected(profile):
         call(profile, Model(None), "不同输入", turn_id="same")
 
 
+def test_competing_same_turn_replays_receipt_when_the_winner_finishes_before_lock_acquisition(profile, monkeypatch):
+    calls = capture_product(monkeypatch)
+    original_open = Path.open
+    completed = []
+    race_started = False
+    description = "请调查 Example 的设置"
+    workspace = bridge._configuration_arguments(str(profile))[1]["--target-project"]
+    Path(workspace).mkdir(exist_ok=True)
+    options = {"turn_id": "same", "ordinary_message": True, "ordinary_workspace": workspace}
+
+    def racing_open(path, mode="r", *args, **kwargs):
+        nonlocal race_started
+        if path.name == "active.lock" and mode == "x" and not race_started:
+            race_started = True
+            completed.append(call(profile, decision("modify_project", target="configured_project"), description, **options))
+        return original_open(path, mode, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", racing_open)
+    retry = Model(None)
+    replay = call(profile, retry, description, **options)
+    assert [replay] == completed and replay["status"] == "awaiting_approval"
+    assert len(calls) == 1 and not retry.calls
+    assert not list(profile.parent.rglob("active.lock"))
+
+
+def test_contending_turn_never_releases_the_active_owners_lock(profile):
+    contender = Model(None)
+
+    def concurrent_request():
+        lock, = profile.parent.rglob("active.lock")
+        original = lock.read_bytes()
+        result = call(profile, contender, "同时修改", turn_id="contender")
+        assert result["status"] == "routing_indeterminate" and not result["product_owner_invoked"]
+        assert lock.read_bytes() == original
+
+    owner = Model(decision("clarify", question="请选择工程"), during=concurrent_request)
+    assert call(profile, owner, "配置改动", turn_id="owner")["status"] == "needs_clarification"
+    assert not contender.calls and not list(profile.parent.rglob("active.lock"))
+
+
+@pytest.mark.parametrize("filename", ["request.json", "trace.json"])
+def test_routing_write_failure_releases_own_lock_and_preserves_dispatched_turn(profile, monkeypatch, filename):
+    calls = capture_product(monkeypatch)
+    original_save = routing._save
+    failed = False
+
+    def fail_once(path, value):
+        nonlocal failed
+        if path.name == filename and not failed:
+            failed = True
+            raise OSError("controlled routing persistence failure")
+        return original_save(path, value)
+
+    monkeypatch.setattr(routing, "_save", fail_once)
+    model = Model(decision("modify_project", target="configured_project"))
+    with pytest.raises(OSError, match="controlled routing persistence failure"):
+        call(profile, model, "配置改动", turn_id="same")
+    assert not list(profile.parent.rglob("active.lock"))
+    resumed = call(profile, model, "配置改动", turn_id="same")
+    assert resumed["status"] == ("awaiting_approval" if filename == "request.json" else "routing_indeterminate")
+    assert len(model.calls) == len(calls) == 1
+
+
+def test_incomplete_write_of_owned_lock_does_not_block_the_next_attempt(profile, monkeypatch):
+    original_dump = json.dump
+    failed = False
+
+    def fail_lock_write(data, stream, *args, **kwargs):
+        nonlocal failed
+        if Path(stream.name).name == "active.lock" and not failed:
+            failed = True
+            stream.write('{"turn_id":')
+            raise OSError("controlled lock write failure")
+        return original_dump(data, stream, *args, **kwargs)
+
+    monkeypatch.setattr(json, "dump", fail_lock_write)
+    with pytest.raises(OSError, match="controlled lock write failure"):
+        pending(profile, turn_id="same")
+    assert not list(profile.parent.rglob("active.lock"))
+    assert pending(profile, turn_id="same")["status"] == "needs_clarification"
+
+
 def test_unknown_failed_provider_usage_is_not_zero_and_new_turn_can_retry(profile):
     first = pending(profile)
     model = Model(None, during=lambda: (_ for _ in ()).throw(RuntimeError("provider disconnected")))
