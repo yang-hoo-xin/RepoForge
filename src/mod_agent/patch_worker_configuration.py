@@ -9,7 +9,6 @@ responsibility; this loader does not create a verification identity.
 from __future__ import annotations
 
 import hashlib
-import json
 import keyword
 import re
 import sys
@@ -22,72 +21,18 @@ from types import ModuleType
 from typing import Any
 from uuid import uuid4
 
+from src.mod_agent.patch_worker_json import (
+    PatchWorkerConfigurationError as PatchWorkerConfigurationError,
+    _canonical_bytes,
+    _error,
+    _parse_object,
+    _read_bytes,
+    read_json_object as read_json_object,
+)
 from src.mod_agent.proposal.patch_agent_loop import PatchAgentLoopError, PatchAgentLoopPolicy
 
 SCHEMA_VERSION = "patch_worker_configuration_v1"
 _SHA256 = re.compile(r"[0-9a-f]{64}\Z")
-
-
-class PatchWorkerConfigurationError(ValueError):
-    """Reject a selected configuration or its local factory with a stable code."""
-
-    def __init__(self, code: str, message: str) -> None:
-        super().__init__(f"{code}: {message}")
-        self.code = code
-
-
-def _error(code: str, message: str) -> PatchWorkerConfigurationError:
-    return PatchWorkerConfigurationError(code, message)
-
-
-def _unique_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
-    result: dict[str, Any] = {}
-    for name, value in pairs:
-        if name in result:
-            raise ValueError("Duplicate JSON object key.")
-        result[name] = value
-    return result
-
-
-def _reject_constant(_value: str) -> None:
-    raise ValueError("Non-finite JSON number.")
-
-
-def _canonical_bytes(value: Any) -> bytes:
-    return json.dumps(
-        value, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False
-    ).encode("utf-8")
-
-
-def _parse_object(raw: bytes) -> dict[str, Any]:
-    try:
-        value = json.loads(
-            raw.decode("utf-8"), object_pairs_hook=_unique_object,
-            parse_constant=_reject_constant,
-        )
-        # Also reject finite JSON syntax whose exponent overflows Python float.
-        _canonical_bytes(value)
-    except (UnicodeError, ValueError, TypeError) as exc:
-        raise _error("PATCH_WORKER_CONFIGURATION_JSON_INVALID", "Expected strict UTF-8 JSON.") from exc
-    if type(value) is not dict:
-        raise _error("PATCH_WORKER_CONFIGURATION_SHAPE_INVALID", "Expected one JSON object.")
-    return value
-
-
-def _read_bytes(path: Path, code: str) -> bytes:
-    try:
-        return path.read_bytes()
-    except (OSError, ValueError) as exc:
-        raise _error(code, "The selected local file could not be read.") from exc
-
-
-def read_json_object(path: str | Path) -> dict[str, Any]:
-    """Read a JSON object, rejecting duplicate keys and non-finite numbers."""
-    try:
-        selected = Path(path)
-    except (TypeError, ValueError) as exc:
-        raise _error("PATCH_WORKER_CONFIGURATION_READ_FAILED", "Invalid local JSON path.") from exc
-    return _parse_object(_read_bytes(selected, "PATCH_WORKER_CONFIGURATION_READ_FAILED"))
 
 
 def _file_reference(path: Path, raw: bytes) -> dict[str, str]:
@@ -202,6 +147,10 @@ class PatchWorkerConfiguration:
     enable_recovery_loop: bool
     _reference: dict[str, str]
     _evaluator: _LazyBehaviorEvaluator | None
+    tool_surface: str = "legacy"
+    tool_menu_mode: str | None = None
+    external_tools_ref: dict[str, str] | None = None
+    revision_ref: dict[str, str] | None = None
 
     @property
     def reference(self) -> dict[str, str]:
@@ -218,8 +167,30 @@ class PatchWorkerConfiguration:
             raise _error("PATCH_WORKER_CONFIGURATION_READ_FAILED", "Invalid local configuration path.") from exc
         raw = _read_bytes(selected_path, "PATCH_WORKER_CONFIGURATION_READ_FAILED")
         value = _parse_object(raw)
-        if set(value) != {"schema_version", "policy", "enable_recovery_loop", "behavior_evaluator"}:
+        required = {"schema_version", "policy", "enable_recovery_loop", "behavior_evaluator"}
+        if not required <= set(value) <= required | {"tool_surface", "tool_menu_mode", "external_tools_ref", "revision_ref"}:
             raise _error("PATCH_WORKER_CONFIGURATION_SHAPE_INVALID", "Configuration fields must match the declared schema.")
+        if value.get("tool_surface", "legacy") not in ("legacy", "intent-v2"):
+            raise _error("PATCH_WORKER_TOOL_SURFACE_INVALID", "Use legacy or intent-v2 for tool_surface.")
+        external_ref = value.get("external_tools_ref")
+        revision_ref = value.get("revision_ref")
+        if revision_ref is not None:
+            from src.mod_agent.model_qualification import read_bound_json
+            if (not isinstance(revision_ref, dict) or set(revision_ref) != {"path", "sha256"}
+                    or not Path(revision_ref["path"]).is_absolute()
+                    or read_bound_json(revision_ref).get("schema") != "repository-requested-revision.v1"):
+                raise _error("PATCH_WORKER_REVISION_INVALID", "Expected a registered repository revision.")
+        if external_ref is not None:
+            from src.mod_agent.repository_external_tools import load_registration
+
+            if (value.get("tool_surface") != "intent-v2" or value.get("tool_menu_mode") not in ("full", "on_demand")
+                    or not isinstance(external_ref, dict)
+                    or set(external_ref) != {"path", "sha256"} or not Path(external_ref["path"]).is_absolute()):
+                raise _error("PATCH_WORKER_EXTERNAL_TOOLS_INVALID", "Expected a pinned host registration for intent-v2.")
+            load_registration(external_ref)
+        if "tool_menu_mode" in value and (value.get("tool_surface") != "intent-v2"
+                or value["tool_menu_mode"] not in ("full", "on_demand")):
+            raise _error("PATCH_WORKER_TOOL_MENU_MODE_INVALID", "An intent-v2 worker supports full or on_demand menus.")
         if value["schema_version"] != SCHEMA_VERSION:
             raise _error("PATCH_WORKER_CONFIGURATION_VERSION_INVALID", "Unsupported configuration schema version.")
         policy_value = value["policy"]
@@ -264,7 +235,7 @@ class PatchWorkerConfiguration:
                 configuration_ref=configuration_ref, factory_ref=factory_ref,
                 factory_name=name, kwargs=kwargs,
             )
-        return cls(policy, recovery, configuration_ref, evaluator)
+        return cls(policy, recovery, configuration_ref, evaluator, value.get("tool_surface", "legacy"), value.get("tool_menu_mode"), external_ref, revision_ref)
 
 
 __all__ = [

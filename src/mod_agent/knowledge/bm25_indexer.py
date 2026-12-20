@@ -174,12 +174,7 @@ class BM25Indexer:
         doc_length: int,
         avg_doc_length: float,
     ) -> float:
-        idf = math.log(1 + (document_count - doc_freq + 0.5) / (doc_freq + 0.5))
-        numerator = term_freq * (self.k1 + 1)
-        denominator = term_freq + self.k1 * (
-            1 - self.b + self.b * (doc_length / avg_doc_length)
-        )
-        return idf * (numerator / denominator)
+        return bm25_term_score(term_freq, doc_freq, document_count, doc_length, avg_doc_length, self.k1, self.b)
 
     @staticmethod
     def _hit(
@@ -207,6 +202,13 @@ class BM25Indexer:
             excerpt=chunk.chunk_text.strip()[:240],
             metadata=dict(chunk.metadata),
         )
+
+
+def bm25_term_score(term_freq, doc_freq, document_count, doc_length, avg_doc_length, k1=1.5, b=0.75):
+    """Shared score for persistent and revision-scoped in-memory source searches."""
+    idf = math.log(1 + (document_count - doc_freq + 0.5) / (doc_freq + 0.5))
+    denominator = term_freq + k1 * (1 - b + b * doc_length / avg_doc_length)
+    return idf * (term_freq * (k1 + 1) / denominator)
 
 
 def tokenize_bm25(text: str) -> tuple[str, ...]:

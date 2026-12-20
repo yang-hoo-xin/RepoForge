@@ -53,6 +53,14 @@ from src.mod_agent.runtime import RuntimeEvidenceItem, build_real_runtime_eviden
 from tests.fixtures.local_request_profile import request_budget_args
 
 
+def test_cli_help_uses_canonical_repoforge_agent_command(capsys: pytest.CaptureFixture[str]) -> None:
+    with pytest.raises(SystemExit) as exit_info:
+        main(["--help"])
+
+    assert exit_info.value.code == 0
+    assert capsys.readouterr().out.startswith("usage: repoforge-agent ")
+
+
 @pytest.fixture()
 def injected_ollama_runtime(monkeypatch: pytest.MonkeyPatch) -> list[str]:
     """Keep identity pre/postflight real while replacing only its HTTP boundary."""

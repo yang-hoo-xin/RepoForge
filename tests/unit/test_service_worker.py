@@ -32,6 +32,27 @@ class CacheClient:
         self.writes.append((key, value, options))
 
 
+@pytest.fixture(autouse=True)
+def cache_owner_boundary(monkeypatch):
+    """Fake only the cache storage owner; actual Lua capacity has separate checks."""
+    class CacheStore:
+        def __init__(self, client, namespace, **policy):
+            self.client, self.namespace, self.policy = client, namespace, policy
+
+        def cache_key(self, digest):
+            namespace = hashlib.sha256(self.namespace.encode()).hexdigest()
+            return "agent-service:{" + namespace + "}:cache:" + digest
+
+        def cache_get(self, digest):
+            raw = self.client.get(self.cache_key(digest))
+            return self.client.get(self.namespace + ":query-cache:" + digest) if raw is None else raw
+
+        def cache_put(self, digest, encoded):
+            self.client.set(self.cache_key(digest), encoded, ex=self.policy["cache_ttl_seconds"])
+
+    monkeypatch.setattr(backends, "RedisJobStore", CacheStore)
+
+
 def test_redis_cache_retains_binding_integrity_and_ttl():
     client = CacheClient()
     cache = backends.RedisQueryCache(client, "test", 30)
@@ -69,7 +90,8 @@ def test_query_owner_does_not_publish_partial_failure_to_redis():
 def config(tmp_path):
     return SimpleNamespace(work_root=tmp_path,settings_path=tmp_path/"settings.yaml",agent_profiles={},
         namespace="test",redis_url="redis://:PRIVATE_PASSWORD@127.0.0.1:6379/0",query_cache_ttl=30,
-        max_job_seconds=10,lease_seconds=3,retry_delay_seconds=1)
+        max_job_seconds=10,lease_seconds=3,retry_delay_seconds=1,retention_seconds=86400,max_pending=1000,
+        capacity_bytes=64*1024**2,cache_capacity_bytes=16*1024**2)
 
 
 def test_queued_settings_drift_rejected_before_query_owner(tmp_path):
@@ -151,6 +173,22 @@ def test_agent_uses_registered_pinned_profile_and_stable_conversation(tmp_path,m
     assert len(calls) == 2
 
 
+def test_background_job_uses_pinned_repository_and_explicit_repair_scope(tmp_path,monkeypatch):
+    cfg = config(tmp_path)
+    profile = tmp_path/"profile.json"
+    profile.write_text('{"arguments":[]}')
+    cfg.agent_profiles = {"registered":profile}
+    monkeypatch.setattr(backends,"_profile",lambda *_:SimpleNamespace(repository_profile=True,target_project=tmp_path))
+    digest = hashlib.sha256(profile.read_bytes()).hexdigest()
+    payload = {"profile_id":"registered", "description":"fix", "_profile_sha256":digest,"conversation_id":"chat",
+               "turn_id":"turn", "repository_repair_profile_sha256":digest}
+    route = backends.run_agent(payload,cfg,job_id="job",routing=lambda **kwargs:kwargs)
+    assert (route["repository_workspace"], route["explicit_repository_goal"],route["conversation_id"]) == (
+        str(tmp_path.resolve()),"repair","chat")
+    with pytest.raises(backends.BackendError,match="BACKGROUND_SCOPE_INVALID"):
+        backends.run_agent({**payload,"repository_repair_profile_sha256":"0"*64},cfg,job_id="job",routing=lambda **_:pytest.fail())
+
+
 @pytest.mark.parametrize("field,value", [("defer_approval",False),("run_gtfo_runtime",True),
     ("allow_game_launch",True),("allow_game_directory_write",True),("runtime_plugin_destination","C:/GTFO/mod.dll")])
 def test_agent_profile_cannot_admit_runtime_or_implicit_apply(monkeypatch,field,value):
@@ -204,12 +242,30 @@ def runner_result(envelope=None, **process):
     def run(argv,**kwargs):
         request = json.loads(Path(argv[argv.index("--request")+1]).read_bytes())
         assert "PRIVATE_PASSWORD" not in json.dumps(request)
-        assert kwargs["environment"]["SERVICE_CHILD_REDIS_URL"].startswith("redis://")
+        if request["job"]["kind"] == "query":
+            assert kwargs["environment"]["SERVICE_CHILD_REDIS_URL"].startswith("redis://")
+        else:
+            assert "SERVICE_CHILD_REDIS_URL" not in kwargs["environment"]
         if envelope is not None:
             execute.save(argv[argv.index("--result")+1],{"schema":"service-attempt-result.v1",
                 "job_id":request["job"]["id"],"attempt":request["job"]["attempt"],**envelope})
         return {"status":"exited","started":True,"exit_code":0,"timeout":False,**process}
     return run
+
+
+@pytest.mark.parametrize("kind", ["agent","query"])
+def test_worker_filters_parent_service_credentials_before_starting_a_business_process(tmp_path,monkeypatch,kind):
+    for key in ("SERVICE_API_TOKEN","SERVICE_REDIS_URL","SERVICE_CHILD_REDIS_URL","REDISCLI_AUTH"):
+        monkeypatch.setenv(key, "must-remain-at-service-boundary")
+    seen = []
+    def verify(argv,**kwargs):
+        env = kwargs["environment"]
+        assert not {"SERVICE_API_TOKEN","SERVICE_REDIS_URL","REDISCLI_AUTH"}.intersection(k.upper() for k in env)
+        assert "must-remain-at-service-boundary" not in env.values()
+        assert ("SERVICE_CHILD_REDIS_URL" in env) == (kind == "query")
+        seen.append(True)
+        return runner_result({"ok":True,"result":{"status":"controlled"}})(argv,**kwargs)
+    assert worker.run_once(Store(kind),config(tmp_path),worker_id="test",runner=verify) and seen
 
 
 def test_completed_job_preserves_failed_business_status(tmp_path):
@@ -424,7 +480,7 @@ def configure_worker_loop(monkeypatch, tmp_path, store):
     cfg = config(tmp_path)
     cfg.retention_seconds, cfg.max_pending, cfg.poll_seconds = 60, 10, 0.1
     monkeypatch.setattr("src.service_layer.config.ServiceConfig.from_env", lambda:cfg)
-    monkeypatch.setattr("redis.Redis.from_url", lambda *args, **kwargs:object())
+    monkeypatch.setattr(worker, "worker_redis_client", lambda *args, **kwargs:SimpleNamespace(close=lambda:None))
     monkeypatch.setattr("src.service_layer.store.RedisJobStore", lambda *args, **kwargs:store)
     return cfg
 
@@ -451,7 +507,7 @@ def test_worker_recovers_transient_poll_errors_without_replaying_agent(tmp_path,
     store = RestartingStore()
     cfg = configure_worker_loop(monkeypatch, tmp_path, store)
     sleeps = []
-    monkeypatch.setattr(worker.time, "sleep", sleeps.append)
+    monkeypatch.setattr(worker.WorkerShutdown, "wait", lambda self, delay:sleeps.append(delay))
     with pytest.raises(StopLoopError):
         worker.main(["--worker-id", "test"])
     assert store.claims == 3 and store.recovery_calls == 4

@@ -1,5 +1,6 @@
 {
-  "name": "@local/dsh-mod-agent",
+  "name": "@local/dsh-repoforge-agent",
+  "description": "RepoForge Agent for DSH repository conversations",
   "version": "0.1.0",
   "private": true,
   "type": "module",

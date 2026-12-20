@@ -15,7 +15,14 @@ from prometheus_client import CollectorRegistry, Counter, Histogram, generate_la
 from src.service_layer.config import ServiceConfig
 from src.service_layer.http_limits import BodyLimitMiddleware
 from src.service_layer.schemas import JobSubmission
-from src.service_layer.store import IdempotencyConflict, QueueFull, RedisJobStore
+from src.service_layer.store import (
+    CapacityExceeded,
+    CapacityPolicyMismatch,
+    CapacityStateError,
+    IdempotencyConflict,
+    QueueFull,
+    RedisJobStore,
+)
 
 
 def public_job(job):
@@ -34,6 +41,8 @@ def create_app(config: ServiceConfig | None = None, *, store=None):
                              socket_connect_timeout=5),
         namespace=config.namespace, retention_seconds=config.retention_seconds,
         max_pending=config.max_pending,
+        capacity_bytes=config.capacity_bytes, cache_capacity_bytes=config.cache_capacity_bytes,
+        cache_ttl_seconds=config.query_cache_ttl,
     )
     registry = CollectorRegistry()
     requests = Counter("service_http_requests_total", "HTTP responses", ["route", "method", "status"], registry=registry)
@@ -77,6 +86,12 @@ def create_app(config: ServiceConfig | None = None, *, store=None):
     def available(operation, *args, **kwargs):
         try:
             return operation(*args, **kwargs)
+        except CapacityExceeded:
+            # Scope: refusal before new work is admitted, including a new rate identity.
+            # 为什么要有它：容量不足不能返回已接单，也不能绕过限流记录占用；返回可重试的背压，不回显内部数据。
+            raise HTTPException(429, "Service capacity reached", headers={"Retry-After": "1"}) from None
+        except (CapacityPolicyMismatch, CapacityStateError):
+            raise HTTPException(503, "Job store capacity policy unavailable", headers={"Retry-After": "1"}) from None
         except redis.RedisError:
             raise HTTPException(503, "Job store unavailable", headers={"Retry-After": "1"}) from None
 
@@ -102,6 +117,8 @@ def create_app(config: ServiceConfig | None = None, *, store=None):
             digest = hashlib.sha256(Path(selected).read_bytes()).hexdigest()
         except OSError:
             raise HTTPException(503, "Configured business input is unavailable") from None
+        if payload.get("repository_repair_profile_sha256") not in (None, digest):
+            raise HTTPException(409, "Registered repository profile differs from the chat configuration")
         payload["_settings_sha256" if body.kind == "query" else "_profile_sha256"] = digest
         try:
             job, created = available(store.submit, body.kind, payload, idempotency_key,
@@ -114,6 +131,18 @@ def create_app(config: ServiceConfig | None = None, *, store=None):
         response.headers["Location"] = "/v1/jobs/" + job["id"]
         return {"job": public_job(job), "created": created,
                 "completion_scope": "Job completion preserves the domain result; it does not imply Agent delivery."}
+
+    @app.get("/v1/repository-job-requests/{request_key}", dependencies=[Depends(authorized)])
+    def repository_job_status(request_key: str):
+        import re
+        if not re.fullmatch(r"rf_[a-f0-9]{64}", request_key):
+            raise HTTPException(404, "Repository job not found")
+        job = available(store.get_by_submission_key, request_key)
+        if job is None or job["kind"] != "agent" or not job["payload"].get("repository_repair_profile_sha256"):
+            raise HTTPException(404, "Repository job not found")
+        payload = job["payload"]
+        return {**public_job(job), "conversation_id": payload["conversation_id"], "turn_id": payload["turn_id"],
+                "profile_sha256": payload["repository_repair_profile_sha256"]}
 
     @app.get("/v1/jobs/{job_id}", dependencies=[Depends(authorized)])
     def status(job_id: str):
@@ -132,6 +161,7 @@ def create_app(config: ServiceConfig | None = None, *, store=None):
         if view not in {"artifacts", "status", "dashboard"}:
             raise HTTPException(404, "Unknown artifact view")
         from urllib.parse import quote
+
         from src.mod_agent.api.http_server import ModAgentHttpApi
         from src.mod_agent.artifacts import ArtifactStore
 

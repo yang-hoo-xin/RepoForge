@@ -1,0 +1,6 @@
+{
+  "name": "@local/dsh-repoforge-backend-provider",
+  "private": true,
+  "type": "module",
+  "exports": "./index.mjs"
+}

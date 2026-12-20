@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, mkdir, writeFile, readFile } from 'node:fs/promises';
+import { mkdtemp, mkdir, writeFile, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -62,7 +62,7 @@ test('host registers human commands only and returns backend errors without mode
     on: (name, handler) => events.push({ name, handler }) }, config);
   assert.equal(events[0].name, 'agent/pre-step');
   assert.deepEqual(await events[0].handler({}, () => assert.fail('DSH must not enter model generation')), { kind: 'reject' });
-  assert.deepEqual(commands.map(command => command.name), ['mod-continue', 'mod-resume', 'mod-observe', 'mod-investigate', 'mod-remember', 'mod-memory', 'mod-runs', 'mod-status', 'mod-review', 'mod-approve', 'mod-reject', 'mod-delivery', 'mod-deliver', 'mod-decline', 'mod-submit', 'mod-deployment', 'mod-deploy', 'mod-tasks', 'mod-run', 'mod-new']);
+  assert.deepEqual(commands.map(command => command.name), ['mod-continue', 'mod-resume', 'mod-observe', 'mod-investigate', 'mod-remember', 'mod-memory', 'mod-runs', 'mod-status', 'mod-review', 'mod-approve', 'mod-reject', 'mod-delivery', 'mod-deliver', 'mod-decline', 'mod-submit', 'mod-deployment', 'mod-deploy', 'mod-tasks', 'repo', 'mod-run', 'mod-new']);
   assert.equal((await commands.find(command => command.name === 'mod-status').handler({ rawInput: '', signal: new AbortController().signal })).kind, 'error');
   const failed = await commands.find(command => command.name === 'mod-runs').handler({ rawInput: '', signal: new AbortController().signal });
   assert.deepEqual(failed, { kind: 'error', text: 'QUERY_BACKEND_FAILED' });
@@ -135,19 +135,40 @@ test('display keeps a failed or unresolved task separate from query success', ()
   assert.throws(() => renderResult(data([]), 'missing'), /RUN_NOT_UNIQUE_OR_MISSING/u);
 });
 
-test('real product query reads retained 013 without changing its journal', async () => {
-  const repo = resolve(fileURLToPath(new URL('../../..', import.meta.url)));
-  const store = join(repo, 'artifacts', 'g1_assisted_findings_context_repaired_27b_fc', 'store');
-  const journalPath = join(store, 'cr', 'bd085763297c4de2a004d12a3c1f4e74.json');
-  const before = await readFile(journalPath);
+async function assertReadOnlyQuery(repo, store, journalPath, before) {
   const journal = JSON.parse(before);
   const config = validateConfig({ pythonExecutable: python, repositoryRoot: repo,
     artifactStoreRoot: store, featureId: journal.feature_id });
   const result = await queryBackend(config, { runId: journal.run_id });
   const displayed = JSON.parse(renderResult(result, journal.run_id));
+  assert.equal(displayed.records[0].run_id, journal.run_id);
   assert.equal(displayed.records[0].stop_code, 'PATCH_AGENT_UPSTREAM_REQUESTED');
   assert.equal(displayed.records[0].proposal_admitted, false);
   assert.deepEqual(await readFile(journalPath), before);
+}
+
+test('real product query preserves a synthetic journal and retained 013 when available', async t => {
+  const repo = resolve(fileURLToPath(new URL('../../..', import.meta.url)));
+  const store = await mkdtemp(join(tmpdir(), 'dsh-query-'));
+  t.after(() => rm(store, { recursive: true, force: true }));
+  await mkdir(join(store, 'cr'));
+  const journalPath = join(store, 'cr', 'synthetic.json');
+  const before = Buffer.from(JSON.stringify({
+    receipt_version: 'patch_continuation_attempt_v1',
+    feature_id: 'feature_query_only', run_id: 'synthetic_upstream', proposal_admitted: false,
+    terminal_result: { status: 'partial', terminal_stage: 'generate_patch_proposal' },
+    factory_receipt: { patch_agent_loop: { termination: { code: 'PATCH_AGENT_UPSTREAM_REQUESTED' } } },
+  }));
+  await writeFile(journalPath, before);
+  await assertReadOnlyQuery(repo, store, journalPath, before);
+
+  // 为什么要有它：公开副本不含本地运行原件，保有原件的环境还要核对历史记录。
+  const retainedStore = join(repo, 'artifacts', 'g1_assisted_findings_context_repaired_27b_fc', 'store');
+  const retainedPath = join(retainedStore, 'cr', 'bd085763297c4de2a004d12a3c1f4e74.json');
+  const retained = await readFile(retainedPath).catch(error => {
+    if (error.code !== 'ENOENT') throw error;
+  });
+  if (retained) await assertReadOnlyQuery(repo, retainedStore, retainedPath, retained);
 });
 
 test('review only accepts a run ID and administrator-configured workspace', async () => {

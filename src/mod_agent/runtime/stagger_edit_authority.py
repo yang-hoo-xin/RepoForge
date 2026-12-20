@@ -144,13 +144,56 @@ class StaggerEditAuthorityMaterializationError(
 
 def _materialization_write(
     store: ArtifactStore,
+    store_steps: list[EditAuthorityStoreStepV1],
     *,
-    role: str,
-    write_arguments: dict[str, Any],
-) -> tuple[EditAuthorityStoreStepV1, ArtifactRef | None]:
-    result = store.write_with_result(**write_arguments)
-    step = EditAuthorityStoreStepV1(role=role, store_result=result)
-    return step, result.artifact_ref
+    feature_id: str,
+    artifact_type: str,
+    payload: dict[str, Any],
+    upstream_refs: list[ArtifactRef],
+    exact_revision_upstream_types: set[str],
+    status: str = "success",
+) -> ArtifactRef | None:
+    # 为什么要有它：同一次写入的角色、回执和返回引用必须一致，部分写入也要保留在原有步骤顺序里。
+    result = store.write_with_result(
+        feature_id=feature_id,
+        artifact_type=artifact_type,
+        payload=payload,
+        status=status,
+        upstream_refs=upstream_refs,
+        exact_revision_upstream_types=exact_revision_upstream_types,
+    )
+    step = EditAuthorityStoreStepV1(role=artifact_type, store_result=result)
+    ref = result.artifact_ref
+    store_steps.append(step)
+    return ref
+
+
+def _write_preflighted_approval(
+    store: ArtifactStore,
+    store_steps: list[EditAuthorityStoreStepV1],
+    *,
+    feature_id: str,
+    payload: dict[str, Any],
+    request_ref: ArtifactRef,
+    resume_report_ref: ArtifactRef,
+    following_artifacts: tuple[str, ...],
+) -> ArtifactRef | None:
+    # 为什么要有它：先核对当前路径中全部待写类型，再落下第一份批准记录，避免遗漏后续产物的预检。
+    try:
+        store.preflight_atomic_commit(
+            feature_id=feature_id,
+            artifact_types=("edit_authority_approval", *following_artifacts),
+        )
+    except Exception as exc:
+        _raise_materialization_failure(exc, failure_stage="store_preflight", store_steps=store_steps)
+    return _materialization_write(
+        store, store_steps,
+        feature_id=feature_id,
+        artifact_type="edit_authority_approval",
+        payload=payload,
+        upstream_refs=[request_ref, resume_report_ref],
+        exact_revision_upstream_types={"edit_authority_request", "resume_report"},
+    )
 
 
 def _incomplete_materialization_result(
@@ -222,32 +265,17 @@ def preflight_stagger_edit_authority(
         )
 
     store = ArtifactStore(artifact_store_root)
-    refs = {
-        "feature_spec": _artifact_ref(
-            feature_id=feature_id,
-            artifact_type="feature_spec",
-            path=feature_spec_path,
-            artifact_hash=feature_spec_hash,
-        ),
-        "runtime_evidence": _artifact_ref(
-            feature_id=feature_id,
-            artifact_type="runtime_evidence",
-            path=runtime_evidence_path,
-            artifact_hash=runtime_evidence_hash,
-        ),
-        "implementation_plan": _artifact_ref(
-            feature_id=feature_id,
-            artifact_type="implementation_plan",
-            path=implementation_plan_path,
-            artifact_hash=implementation_plan_hash,
-        ),
-        "patch_proposal": _artifact_ref(
-            feature_id=feature_id,
-            artifact_type="patch_proposal",
-            path=patch_proposal_path,
-            artifact_hash=patch_proposal_hash,
-        ),
-    }
+    refs = _authority_refs(
+        feature_id=feature_id,
+        feature_spec_path=feature_spec_path,
+        feature_spec_hash=feature_spec_hash,
+        runtime_evidence_path=runtime_evidence_path,
+        runtime_evidence_hash=runtime_evidence_hash,
+        implementation_plan_path=implementation_plan_path,
+        implementation_plan_hash=implementation_plan_hash,
+        patch_proposal_path=patch_proposal_path,
+        patch_proposal_hash=patch_proposal_hash,
+    )
     envelopes = {
         artifact_type: store.read(ref)
         for artifact_type, ref in refs.items()
@@ -1805,38 +1833,14 @@ def _apply_approved_stagger_edit_authority(
     )
 
     store_steps: list[EditAuthorityStoreStepV1] = []
-    try:
-        store.preflight_atomic_commit(
-            feature_id=feature_id,
-            artifact_types=(
-                "edit_authority_approval",
-                "evidence_pack",
-                "implementation_plan",
-                "binding_resolution",
-            ),
-        )
-    except Exception as exc:
-        _raise_materialization_failure(
-            exc,
-            failure_stage="store_preflight",
-            store_steps=store_steps,
-        )
-    approval_step, approval_ref = _materialization_write(
-        store,
-        role="edit_authority_approval",
-        write_arguments={
-            "feature_id": feature_id,
-            "artifact_type": "edit_authority_approval",
-            "payload": approval_payload,
-            "status": "success",
-            "upstream_refs": [request_ref, resume_report_ref],
-            "exact_revision_upstream_types": {
-                "edit_authority_request",
-                "resume_report",
-            },
-        },
+    approval_ref = _write_preflighted_approval(
+        store, store_steps,
+        feature_id=feature_id,
+        payload=approval_payload,
+        request_ref=request_ref,
+        resume_report_ref=resume_report_ref,
+        following_artifacts=("evidence_pack", "implementation_plan", "binding_resolution"),
     )
-    store_steps.append(approval_step)
     if approval_ref is None:
         return _incomplete_materialization_result(store_steps=store_steps)
 
@@ -1851,32 +1855,21 @@ def _apply_approved_stagger_edit_authority(
         )
     except Exception as exc:
         _raise_materialization_failure(
-            exc,
-            failure_stage="materialization_validation",
-            store_steps=store_steps,
+            exc, failure_stage="materialization_validation", store_steps=store_steps
         )
-    evidence_step, evidence_ref = _materialization_write(
-        store,
-        role="evidence_pack",
-        write_arguments={
-            "feature_id": feature_id,
-            "artifact_type": "evidence_pack",
-            "payload": evidence_payload,
-            "status": str(old_evidence_envelope["status"]),
-            "upstream_refs": [
-                refs["feature_spec"],
-                refs["runtime_evidence"],
-                approval_ref,
-                old_evidence_ref,
-            ],
-            "exact_revision_upstream_types": {
-                "runtime_evidence",
-                "edit_authority_approval",
-                "evidence_pack",
-            },
+    evidence_ref = _materialization_write(
+        store, store_steps,
+        feature_id=feature_id,
+        artifact_type="evidence_pack",
+        payload=evidence_payload,
+        status=str(old_evidence_envelope["status"]),
+        upstream_refs=[
+            refs["feature_spec"], refs["runtime_evidence"], approval_ref, old_evidence_ref,
+        ],
+        exact_revision_upstream_types={
+            "runtime_evidence", "edit_authority_approval", "evidence_pack",
         },
     )
-    store_steps.append(evidence_step)
     if evidence_ref is None:
         return _incomplete_materialization_result(store_steps=store_steps)
 
@@ -1893,31 +1886,18 @@ def _apply_approved_stagger_edit_authority(
         )
     except Exception as exc:
         _raise_materialization_failure(
-            exc,
-            failure_stage="materialization_validation",
-            store_steps=store_steps,
+            exc, failure_stage="materialization_validation", store_steps=store_steps
         )
-    plan_step, plan_ref = _materialization_write(
-        store,
-        role="implementation_plan",
-        write_arguments={
-            "feature_id": feature_id,
-            "artifact_type": "implementation_plan",
-            "payload": plan_payload,
-            "status": "success",
-            "upstream_refs": [
-                refs["feature_spec"],
-                evidence_ref,
-                approval_ref,
-                refs["implementation_plan"],
-            ],
-            "exact_revision_upstream_types": {
-                "edit_authority_approval",
-                "implementation_plan",
-            },
-        },
+    plan_ref = _materialization_write(
+        store, store_steps,
+        feature_id=feature_id,
+        artifact_type="implementation_plan",
+        payload=plan_payload,
+        upstream_refs=[
+            refs["feature_spec"], evidence_ref, approval_ref, refs["implementation_plan"],
+        ],
+        exact_revision_upstream_types={"edit_authority_approval", "implementation_plan"},
     )
-    store_steps.append(plan_step)
     if plan_ref is None:
         return _incomplete_materialization_result(store_steps=store_steps)
 
@@ -1968,36 +1948,22 @@ def _apply_approved_stagger_edit_authority(
         resolution["source_patch_allowed"] = False
     except Exception as exc:
         _raise_materialization_failure(
-            exc,
-            failure_stage="materialization_validation",
-            store_steps=store_steps,
+            exc, failure_stage="materialization_validation", store_steps=store_steps
         )
-    resolution_step, resolution_ref = _materialization_write(
-        store,
-        role="binding_resolution",
-        write_arguments={
-            "feature_id": feature_id,
-            "artifact_type": "binding_resolution",
-            "payload": resolution,
-            "status": "success",
-            "upstream_refs": [
-                refs["runtime_evidence"],
-                plan_ref,
-                refs["patch_proposal"],
-                request_ref,
-                approval_ref,
-                evidence_ref,
-            ],
-            "exact_revision_upstream_types": {
-                "runtime_evidence",
-                "patch_proposal",
-                "edit_authority_request",
-                "edit_authority_approval",
-                "evidence_pack",
-            },
+    resolution_ref = _materialization_write(
+        store, store_steps,
+        feature_id=feature_id,
+        artifact_type="binding_resolution",
+        payload=resolution,
+        upstream_refs=[
+            refs["runtime_evidence"], plan_ref, refs["patch_proposal"], request_ref, approval_ref,
+            evidence_ref,
+        ],
+        exact_revision_upstream_types={
+            "runtime_evidence", "patch_proposal", "edit_authority_request",
+            "edit_authority_approval", "evidence_pack",
         },
     )
-    store_steps.append(resolution_step)
     if resolution_ref is None:
         return _incomplete_materialization_result(store_steps=store_steps)
     return {
@@ -2210,37 +2176,14 @@ def _apply_approved_stagger_bounded_observation_authority(
         request_payload=request_payload,
     )
     store_steps: list[EditAuthorityStoreStepV1] = []
-    try:
-        store.preflight_atomic_commit(
-            feature_id=feature_id,
-            artifact_types=(
-                "edit_authority_approval",
-                "evidence_pack",
-                "implementation_plan",
-            ),
-        )
-    except Exception as exc:
-        _raise_materialization_failure(
-            exc,
-            failure_stage="store_preflight",
-            store_steps=store_steps,
-        )
-    approval_step, approval_ref = _materialization_write(
-        store,
-        role="edit_authority_approval",
-        write_arguments={
-            "feature_id": feature_id,
-            "artifact_type": "edit_authority_approval",
-            "payload": approval_payload,
-            "status": "success",
-            "upstream_refs": [request_ref, resume_report_ref],
-            "exact_revision_upstream_types": {
-                "edit_authority_request",
-                "resume_report",
-            },
-        },
+    approval_ref = _write_preflighted_approval(
+        store, store_steps,
+        feature_id=feature_id,
+        payload=approval_payload,
+        request_ref=request_ref,
+        resume_report_ref=resume_report_ref,
+        following_artifacts=("evidence_pack", "implementation_plan"),
     )
-    store_steps.append(approval_step)
     if approval_ref is None:
         return _incomplete_materialization_result(store_steps=store_steps)
 
@@ -2268,32 +2211,21 @@ def _apply_approved_stagger_bounded_observation_authority(
         evidence_payload["trace_refs"] = trace_refs
     except Exception as exc:
         _raise_materialization_failure(
-            exc,
-            failure_stage="materialization_validation",
-            store_steps=store_steps,
+            exc, failure_stage="materialization_validation", store_steps=store_steps
         )
-    evidence_step, evidence_ref = _materialization_write(
-        store,
-        role="evidence_pack",
-        write_arguments={
-            "feature_id": feature_id,
-            "artifact_type": "evidence_pack",
-            "payload": evidence_payload,
-            "status": str(old_evidence_envelope["status"]),
-            "upstream_refs": [
-                refs["feature_spec"],
-                refs["runtime_evidence"],
-                approval_ref,
-                refs["evidence_pack"],
-            ],
-            "exact_revision_upstream_types": {
-                "runtime_evidence",
-                "edit_authority_approval",
-                "evidence_pack",
-            },
+    evidence_ref = _materialization_write(
+        store, store_steps,
+        feature_id=feature_id,
+        artifact_type="evidence_pack",
+        payload=evidence_payload,
+        status=str(old_evidence_envelope["status"]),
+        upstream_refs=[
+            refs["feature_spec"], refs["runtime_evidence"], approval_ref, refs["evidence_pack"],
+        ],
+        exact_revision_upstream_types={
+            "runtime_evidence", "edit_authority_approval", "evidence_pack",
         },
     )
-    store_steps.append(evidence_step)
     if evidence_ref is None:
         return _incomplete_materialization_result(store_steps=store_steps)
 
@@ -2316,29 +2248,16 @@ def _apply_approved_stagger_bounded_observation_authority(
         }
     except Exception as exc:
         _raise_materialization_failure(
-            exc,
-            failure_stage="materialization_validation",
-            store_steps=store_steps,
+            exc, failure_stage="materialization_validation", store_steps=store_steps
         )
-    plan_step, plan_ref = _materialization_write(
-        store,
-        role="implementation_plan",
-        write_arguments={
-            "feature_id": feature_id,
-            "artifact_type": "implementation_plan",
-            "payload": plan_payload,
-            "status": "success",
-            "upstream_refs": [
-                refs["feature_spec"],
-                evidence_ref,
-                approval_ref,
-            ],
-            "exact_revision_upstream_types": {
-                "edit_authority_approval",
-            },
-        },
+    plan_ref = _materialization_write(
+        store, store_steps,
+        feature_id=feature_id,
+        artifact_type="implementation_plan",
+        payload=plan_payload,
+        upstream_refs=[refs["feature_spec"], evidence_ref, approval_ref],
+        exact_revision_upstream_types={"edit_authority_approval"},
     )
-    store_steps.append(plan_step)
     if plan_ref is None:
         return _incomplete_materialization_result(store_steps=store_steps)
     return {
@@ -2820,36 +2739,14 @@ def _apply_approved_existing_binding_reauthorization(
         request_payload=request_payload,
     )
     store_steps: list[EditAuthorityStoreStepV1] = []
-    try:
-        store.preflight_atomic_commit(
-            feature_id=feature_id,
-            artifact_types=(
-                "edit_authority_approval",
-                "binding_resolution",
-            ),
-        )
-    except Exception as exc:
-        _raise_materialization_failure(
-            exc,
-            failure_stage="store_preflight",
-            store_steps=store_steps,
-        )
-    approval_step, approval_ref = _materialization_write(
-        store,
-        role="edit_authority_approval",
-        write_arguments={
-            "feature_id": feature_id,
-            "artifact_type": "edit_authority_approval",
-            "payload": approval_payload,
-            "status": "success",
-            "upstream_refs": [request_ref, resume_report_ref],
-            "exact_revision_upstream_types": {
-                "edit_authority_request",
-                "resume_report",
-            },
-        },
+    approval_ref = _write_preflighted_approval(
+        store, store_steps,
+        feature_id=feature_id,
+        payload=approval_payload,
+        request_ref=request_ref,
+        resume_report_ref=resume_report_ref,
+        following_artifacts=("binding_resolution",),
     )
-    store_steps.append(approval_step)
     if approval_ref is None:
         return _incomplete_materialization_result(store_steps=store_steps)
     try:
@@ -2874,42 +2771,25 @@ def _apply_approved_existing_binding_reauthorization(
         resolution["source_patch_allowed"] = False
     except Exception as exc:
         _raise_materialization_failure(
-            exc,
-            failure_stage="materialization_validation",
-            store_steps=store_steps,
+            exc, failure_stage="materialization_validation", store_steps=store_steps
         )
-    resolution_step, resolution_ref = _materialization_write(
-        store,
-        role="binding_resolution",
-        write_arguments={
-            "feature_id": feature_id,
-            "artifact_type": "binding_resolution",
-            "payload": resolution,
-            "status": "success",
-            "upstream_refs": [
-                refs["feature_spec"],
-                refs["runtime_evidence"],
-                refs["predecessor_implementation_plan"],
-                refs["patch_proposal"],
-                refs["current_implementation_plan"],
-                refs["existing_binding_resolution"],
-                request_ref,
-                approval_ref,
-                evidence_ref,
-            ],
-            "exact_revision_upstream_types": {
-                "feature_spec",
-                "runtime_evidence",
-                "implementation_plan",
-                "patch_proposal",
-                "binding_resolution",
-                "edit_authority_request",
-                "edit_authority_approval",
-                "evidence_pack",
-            },
+    resolution_ref = _materialization_write(
+        store, store_steps,
+        feature_id=feature_id,
+        artifact_type="binding_resolution",
+        payload=resolution,
+        upstream_refs=[
+            refs["feature_spec"], refs["runtime_evidence"],
+            refs["predecessor_implementation_plan"], refs["patch_proposal"],
+            refs["current_implementation_plan"], refs["existing_binding_resolution"], request_ref,
+            approval_ref, evidence_ref,
+        ],
+        exact_revision_upstream_types={
+            "feature_spec", "runtime_evidence", "implementation_plan", "patch_proposal",
+            "binding_resolution", "edit_authority_request", "edit_authority_approval",
+            "evidence_pack",
         },
     )
-    store_steps.append(resolution_step)
     if resolution_ref is None:
         return _incomplete_materialization_result(store_steps=store_steps)
     return {
@@ -3147,37 +3027,14 @@ def _apply_approved_stagger_hud_parent_observation_authority(
         request_payload=request_payload,
     )
     store_steps: list[EditAuthorityStoreStepV1] = []
-    try:
-        store.preflight_atomic_commit(
-            feature_id=feature_id,
-            artifact_types=(
-                "edit_authority_approval",
-                "evidence_pack",
-                "implementation_plan",
-            ),
-        )
-    except Exception as exc:
-        _raise_materialization_failure(
-            exc,
-            failure_stage="store_preflight",
-            store_steps=store_steps,
-        )
-    approval_step, approval_ref = _materialization_write(
-        store,
-        role="edit_authority_approval",
-        write_arguments={
-            "feature_id": feature_id,
-            "artifact_type": "edit_authority_approval",
-            "payload": approval_payload,
-            "status": "success",
-            "upstream_refs": [request_ref, resume_report_ref],
-            "exact_revision_upstream_types": {
-                "edit_authority_request",
-                "resume_report",
-            },
-        },
+    approval_ref = _write_preflighted_approval(
+        store, store_steps,
+        feature_id=feature_id,
+        payload=approval_payload,
+        request_ref=request_ref,
+        resume_report_ref=resume_report_ref,
+        following_artifacts=("evidence_pack", "implementation_plan"),
     )
-    store_steps.append(approval_step)
     if approval_ref is None:
         return _incomplete_materialization_result(store_steps=store_steps)
     try:
@@ -3189,32 +3046,21 @@ def _apply_approved_stagger_hud_parent_observation_authority(
         )
     except Exception as exc:
         _raise_materialization_failure(
-            exc,
-            failure_stage="materialization_validation",
-            store_steps=store_steps,
+            exc, failure_stage="materialization_validation", store_steps=store_steps
         )
-    evidence_step, evidence_ref = _materialization_write(
-        store,
-        role="evidence_pack",
-        write_arguments={
-            "feature_id": feature_id,
-            "artifact_type": "evidence_pack",
-            "payload": evidence_payload,
-            "status": str(old_evidence_envelope["status"]),
-            "upstream_refs": [
-                refs["feature_spec"],
-                refs["runtime_evidence"],
-                approval_ref,
-                refs["evidence_pack"],
-            ],
-            "exact_revision_upstream_types": {
-                "runtime_evidence",
-                "edit_authority_approval",
-                "evidence_pack",
-            },
+    evidence_ref = _materialization_write(
+        store, store_steps,
+        feature_id=feature_id,
+        artifact_type="evidence_pack",
+        payload=evidence_payload,
+        status=str(old_evidence_envelope["status"]),
+        upstream_refs=[
+            refs["feature_spec"], refs["runtime_evidence"], approval_ref, refs["evidence_pack"],
+        ],
+        exact_revision_upstream_types={
+            "runtime_evidence", "edit_authority_approval", "evidence_pack",
         },
     )
-    store_steps.append(evidence_step)
     if evidence_ref is None:
         return _incomplete_materialization_result(store_steps=store_steps)
     try:
@@ -3235,34 +3081,21 @@ def _apply_approved_stagger_hud_parent_observation_authority(
         )
     except Exception as exc:
         _raise_materialization_failure(
-            exc,
-            failure_stage="materialization_validation",
-            store_steps=store_steps,
+            exc, failure_stage="materialization_validation", store_steps=store_steps
         )
-    plan_step, plan_ref = _materialization_write(
-        store,
-        role="implementation_plan",
-        write_arguments={
-            "feature_id": feature_id,
-            "artifact_type": "implementation_plan",
-            "payload": plan_payload,
-            "status": "success",
-            "upstream_refs": [
-                refs["feature_spec"],
-                evidence_ref,
-                approval_ref,
-                refs["current_implementation_plan"],
-                refs["runtime_evidence"],
-            ],
-            "exact_revision_upstream_types": {
-                "evidence_pack",
-                "edit_authority_approval",
-                "implementation_plan",
-                "runtime_evidence",
-            },
+    plan_ref = _materialization_write(
+        store, store_steps,
+        feature_id=feature_id,
+        artifact_type="implementation_plan",
+        payload=plan_payload,
+        upstream_refs=[
+            refs["feature_spec"], evidence_ref, approval_ref, refs["current_implementation_plan"],
+            refs["runtime_evidence"],
+        ],
+        exact_revision_upstream_types={
+            "evidence_pack", "edit_authority_approval", "implementation_plan", "runtime_evidence",
         },
     )
-    store_steps.append(plan_step)
     if plan_ref is None:
         return _incomplete_materialization_result(store_steps=store_steps)
     return {

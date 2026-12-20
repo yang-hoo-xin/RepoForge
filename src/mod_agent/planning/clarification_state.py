@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import time
 from pathlib import Path
 from uuid import uuid4
@@ -38,7 +39,7 @@ def transcript(turns):
 
 
 class ClarificationState:
-    def __init__(self, *, workspace, conversation_id, turn_id, clarification_for, request):
+    def __init__(self, *, workspace, conversation_id, turn_id, clarification_for, request, create=True):
         if not isinstance(conversation_id, str) or not conversation_id.strip() or len(conversation_id) > 256:
             raise ValueError("CLARIFICATION_CONVERSATION_ID_INVALID")
         if turn_id is not None and (not isinstance(turn_id, str) or not turn_id.strip() or len(turn_id) > 256):
@@ -55,7 +56,7 @@ class ClarificationState:
         self.identity = self.root / "session.identity"
         expected_identity = {"layout_version": "clarification_path_v2", "conversation_id": conversation_id,
                              "conversation_sha256": self.conversation_sha256}
-        if self.root == self.short_root:
+        if create and self.root == self.short_root:
             try:
                 self.root.mkdir(parents=True, exist_ok=False)
             except FileExistsError:
@@ -66,17 +67,24 @@ class ClarificationState:
         self._check_conversation_layout()
         self.turn_id = turn_id or uuid4().hex
         self.turn_sha256 = digest(self.turn_id)
+        self.turn = self._turn_path()
+        self.key = digest({**request, "clarification_for": clarification_for})
+        self.lock = self.root / "active.lock"
+        self._lock_stream = None
+        self.parent = None
+        self.resolved_reply = None
+        self.history = []
+
+    @property
+    def locked(self):
+        return self._lock_stream is not None
+
+    def _turn_path(self):
         short_turn = self.root / (self.turn_sha256[:32] + ".json")
         legacy_turn = self.root / (self.turn_sha256 + ".json")
         if short_turn.exists() and legacy_turn.exists():
             raise ValueError("CLARIFICATION_TURN_LAYOUT_CONFLICT")
-        self.turn = legacy_turn if legacy_turn.exists() else short_turn
-        self.key = digest({**request, "clarification_for": clarification_for})
-        self.lock = self.root / "active.lock"
-        self.locked = False
-        self.parent = None
-        self.resolved_reply = None
-        self.history = []
+        return legacy_turn if legacy_turn.exists() else short_turn
 
     def _check_conversation_layout(self):
         if self.short_root.exists() and self.legacy_root.exists():
@@ -108,8 +116,8 @@ class ClarificationState:
                 raise ValueError("CLARIFICATION_TURN_IDENTITY_CONFLICT")
         return claim
 
-    def begin(self, clarification_for, preview_only=False):
-        self._check_conversation_layout()
+    def _replay_existing_turn(self):
+        self.turn = self._turn_path()
         if self.turn.exists():
             claim = self._read_claim(self.turn)
             if claim["turn_id"] != self.turn_id or digest(claim["turn_id"]) != self.turn_sha256:
@@ -117,13 +125,27 @@ class ClarificationState:
             if claim["request_hash"] != self.key:
                 raise ValueError("CLARIFICATION_TURN_REUSED_WITH_DIFFERENT_INPUT")
             return self.replay(claim)
+        return None
+
+    def begin(self, clarification_for, preview_only=False):
+        self._check_conversation_layout()
+        completed = self._replay_existing_turn()
+        if completed is not None:
+            return completed
         try:
-            save(self.lock, {"turn_id": self.turn_id})
+            self._lock_stream = self.lock.open("x", encoding="utf-8")
         except FileExistsError:
             raise ValueError("CLARIFICATION_SESSION_IN_PROGRESS_OR_INTERRUPTED") from None
-        self.locked = True
         try:
-            self.history = sorted((self._read_claim(p) for p in self.root.glob("*.json")),
+            json.dump({"turn_id": self.turn_id}, self._lock_stream)
+            self._lock_stream.flush()
+            # 为什么要有它：首次检查与加锁之间另一个进程可能已经完成同一轮，随后只读取原回执。
+            completed = self._replay_existing_turn()
+            if completed is not None:
+                self.close()
+                return completed
+            claims = (self._read_claim(p) for p in self.root.glob("*.json"))
+            self.history = sorted((row for row in claims if not self._pending_background(row)),
                                   key=lambda row: row["created_ns"])
             pending = None
             for row in self.history:
@@ -131,7 +153,7 @@ class ClarificationState:
                 if not record.get("preview_only"):
                     if record.get("status") == "needs_clarification":
                         pending = record
-                    elif record.get("product_owner_invoked") or record.get("status") != "routing_failed":
+                    elif record.get("product_owner_invoked") or record.get("status") not in {"routing_failed", "chat_reply"}:
                         pending = None
             if clarification_for is not None:
                 candidates = [row for row in self.history if row["route_id"] == clarification_for]
@@ -142,7 +164,7 @@ class ClarificationState:
                     raise ValueError("CLARIFICATION_NOT_PENDING")
                 replies = [row for row in self.history if row.get("clarification_for") == clarification_for
                            and not row.get("preview_only")
-                           and (self.replay(row).get("status") != "routing_failed"
+                           and (self.replay(row).get("status") not in {"routing_failed", "chat_reply"}
                                 or self.replay(row).get("product_owner_invoked"))]
                 if replies:
                     # 为什么要有它：新一轮对旧澄清的纠正不能被旧成功结果吞掉，正文和当前绑定须再核对。
@@ -173,6 +195,25 @@ class ClarificationState:
                 or result.get("route_id") != claim["route_id"]):
             raise ValueError("CLARIFICATION_RECORD_IDENTITY_CHANGED")
         return result
+
+    def _pending_background(self, claim):
+        route = self.workspace / ".dsh-routing" / claim["route_id"]
+        if route.parent != self.workspace / ".dsh-routing" or Path(claim["result_path"]) != route / "result.json":
+            raise ValueError("CLARIFICATION_RECORD_IDENTITY_CHANGED")
+        marker = route / "background-dispatch.json"
+        if (route / "conversation_receipt.json").exists() or not marker.exists():
+            return False
+        saved = json.loads(marker.read_bytes())
+        if saved != {"conversation_id": self.conversation_id, "turn_id": claim["turn_id"],
+                     "request_ref": reference(route / "request.json"), "dispatch_ref": reference(route / "dispatch.json")}:
+            raise ValueError("CLARIFICATION_BACKGROUND_DISPATCH_CHANGED")
+        return True
+
+    def release_dispatched_background(self, route):
+        # 为什么要有它：后台修复保有独立回合，构建期间其他回合仍可交谈且不会继承未完成结果。
+        save(route / "background-dispatch.json", {"conversation_id": self.conversation_id, "turn_id": self.turn_id,
+             "request_ref": reference(route / "request.json"), "dispatch_ref": reference(route / "dispatch.json")})
+        self.close()
 
     def claim(self, route_root, preview_only):
         self._check_conversation_layout()
@@ -206,6 +247,17 @@ class ClarificationState:
             "result_ref": reference(route_root / "result.json")})
 
     def close(self):
-        if self.locked:
-            self.lock.unlink()
-            self.locked = False
+        stream = self._lock_stream
+        if stream is None:
+            return
+        self._lock_stream = None
+        ours = False
+        try:
+            with stream:
+                # 为什么要有它：即使写锁内容失败，也只释放由本进程独占创建且路径仍对应的锁。
+                ours = os.path.samestat(os.fstat(stream.fileno()), self.lock.lstat())
+        except FileNotFoundError:
+            pass
+        finally:
+            if ours:
+                self.lock.unlink(missing_ok=True)

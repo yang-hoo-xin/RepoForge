@@ -22,7 +22,7 @@ ${backend}
     executionConfigPath: join(root, 'original.json'), newTaskConfigPath: join(root, 'new.json') });
   const commands = [];
   apply({ commands: { register: value => commands.push(value) }, on() {} }, config);
-  return { root, config, command: commands.find(row => row.name === 'mod'),
+  return { root, config, command: commands.find(row => row.name === 'repo'),
     calls: async () => (await readFile(join(root, 'calls.jsonl'), 'utf8')).trim().split('\n').map(JSON.parse) };
 }
 

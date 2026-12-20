@@ -1,10 +1,12 @@
 import { spawn } from 'node:child_process';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { readFile, stat } from 'node:fs/promises';
 import { isAbsolute, join } from 'node:path';
+import { renderRepositoryOutcome, repositoryOutcomeStatus, repairReviewLines } from './repository-outcome.mjs';
+import {repositoryBackground, validateBackground} from './repository-background.mjs';
 
-export const name = 'controlled-mod-agent';
-export const inject = ['commands'];
+export const name = 'repoforge-agent';
+export const inject = ['commands', 'sessions'];
 const deliveryInFlight = new Set(); // One host process; durable replay protection stays with the original resume owner.
 
 function requiredText(value, label, max = 300) {
@@ -17,13 +19,32 @@ function requiredText(value, label, max = 300) {
 export function validateConfig(config) {
   const keys = ['pythonExecutable', 'repositoryRoot', 'artifactStoreRoot', 'featureId', 'timeoutMs', 'maxOutputBytes',
     'workspaceRoot', 'targetMod', 'isolatedRoot', 'executionConfigPath', 'runTimeoutMs', 'deliveryRoot',
-    'investigationConfigPath', 'memoryStoreRoot', 'observationDirectory', 'runtimeConfigPath', 'newTaskConfigPath', 'findingsContinuationConfigPath'];
+    'investigationConfigPath', 'memoryStoreRoot', 'observationDirectory', 'runtimeConfigPath', 'newTaskConfigPath', 'findingsContinuationConfigPath',
+    'ordinaryMessages', 'repositoryOnly', 'independentReviewRegistration', 'revisionExecutionConfig', 'backgroundService'];
   if (!config || Object.keys(config).some(key => !keys.includes(key))) throw new Error('INVALID_CONFIG');
-  for (const key of keys.slice(0, 3)) {
+  if (config.backgroundService && !config.repositoryOnly) throw new Error('BACKGROUND_REPOSITORY_MODE_REQUIRED');
+  validateBackground(config.backgroundService);
+  if (config.independentReviewRegistration !== undefined) {
+    const ref = config.independentReviewRegistration;
+    if (!ref || Object.keys(ref).length !== 2 || !isAbsolute(requiredText(ref.path, 'REVIEW_PATH', 4096))
+        || typeof ref.sha256 !== 'string' || !/^[a-f0-9]{64}$/u.test(ref.sha256)) throw new Error('INVALID_INDEPENDENT_REVIEW_REGISTRATION');
+  }
+  if (config.revisionExecutionConfig !== undefined) {
+    const ref = config.revisionExecutionConfig;
+    if (!ref || Object.keys(ref).length !== 2 || !isAbsolute(requiredText(ref.path, 'REVISION_CONFIG_PATH', 4096))
+        || typeof ref.sha256 !== 'string' || !/^[a-f0-9]{64}$/u.test(ref.sha256)) throw new Error('INVALID_REVISION_CONFIG');
+  }
+  if (config.repositoryOnly !== undefined && typeof config.repositoryOnly !== 'boolean') throw new Error('INVALID_REPOSITORY_ONLY');
+  const paths = ['pythonExecutable', 'repositoryRoot'];
+  if (!config.repositoryOnly || config.artifactStoreRoot !== undefined) paths.push('artifactStoreRoot');
+  for (const key of paths) {
     requiredText(config[key], key, 4096);
     if (!isAbsolute(config[key])) throw new Error(`ABSOLUTE_${key}_REQUIRED`);
   }
-  requiredText(config.featureId, 'FEATURE_ID');
+  if (!config.repositoryOnly || config.featureId !== undefined) requiredText(config.featureId, 'FEATURE_ID');
+  if (config.repositoryOnly && !config.executionConfigPath && !config.newTaskConfigPath) {
+    throw new Error('REPOSITORY_EXECUTION_NOT_CONFIGURED');
+  }
   if ((config.workspaceRoot === undefined) !== (config.targetMod === undefined)) throw new Error('SUBMIT_CONFIG_INCOMPLETE');
   if (config.workspaceRoot !== undefined) {
     requiredText(config.workspaceRoot, 'WORKSPACE_ROOT', 4096);
@@ -44,6 +65,9 @@ export function validateConfig(config) {
     if (!isAbsolute(config.deliveryRoot)) throw new Error('ABSOLUTE_DELIVERY_ROOT_REQUIRED');
     if (config.executionConfigPath === undefined) throw new Error('DELIVERY_CONFIG_INCOMPLETE');
   }
+  // 为什么要有它：已安装的配置可以继续使用显式命令；普通消息接入由宿主开启并绑定原执行配置。
+  if (config.ordinaryMessages !== undefined && typeof config.ordinaryMessages !== 'boolean') throw new Error('INVALID_ORDINARY_MESSAGES');
+  if (config.ordinaryMessages && !config.executionConfigPath && !config.newTaskConfigPath) throw new Error('ORDINARY_MESSAGES_NOT_CONFIGURED');
   for (const key of ['investigationConfigPath', 'memoryStoreRoot', 'observationDirectory', 'runtimeConfigPath', 'newTaskConfigPath', 'findingsContinuationConfigPath']) {
     if (config[key] === undefined) continue;
     requiredText(config[key], key, 4096);
@@ -72,10 +96,12 @@ export function backendArguments(config, runId, investigation = false) {
 async function runBackend(config, argv, { signal, input, operation = 'QUERY', acceptedExitCodes = [0] } = {}) {
   if (signal?.aborted) throw new Error(`${operation}_CANCELLED`);
   return new Promise((resolve, reject) => {
+    const privateEnv = new Set(['SERVICE_API_TOKEN','SERVICE_REDIS_URL','SERVICE_CHILD_REDIS_URL','REDISCLI_AUTH']);
+    const environment = Object.fromEntries(Object.entries(process.env).filter(([key]) => !privateEnv.has(key.toUpperCase())));
     const child = spawn(config.pythonExecutable, argv, {
       cwd: config.repositoryRoot, shell: false, windowsHide: true,
       stdio: [input === undefined ? 'ignore' : 'pipe', 'pipe', 'pipe'],
-      env: { ...process.env, PYTHONIOENCODING: 'utf-8' },
+      env: { ...environment, PYTHONIOENCODING: 'utf-8' },
     });
     let size = 0;
     const chunks = [];
@@ -378,11 +404,33 @@ export function parseNewProjectInput(rawInput) {
 }
 
 export async function naturalRequestBackend(config, { description, activeRunId, parentExecutionConfig,
-  conversationId, clarificationFor, turnId, signal }) {
+  conversationId, clarificationFor, turnId, signal, ordinaryMessage = false, ordinaryWorkspace, repositoryWorkspace,
+  explicitRepositoryGoal, reviseRunId }) {
   if (typeof description !== 'string' || !description.trim() || description.includes('\0')
       || Buffer.byteLength(description, 'utf8') > 32768) throw new Error('RUN_REQUEST_INVALID');
-  const selected = { ...config, executionConfigPath: config.newTaskConfigPath ?? config.executionConfigPath };
+  const revisionConfig = reviseRunId === undefined ? null : config.revisionExecutionConfig;
+  const selected = { ...config, executionConfigPath: revisionConfig?.path ?? config.newTaskConfigPath ?? config.executionConfigPath };
   const argv = [...executionArguments(selected), '--route-request'];
+  if (typeof ordinaryMessage !== 'boolean') throw new Error('ORDINARY_MESSAGE_MODE_INVALID');
+  if (ordinaryMessage) {
+    if (typeof ordinaryWorkspace !== 'string' || !isAbsolute(ordinaryWorkspace)) throw new Error('ORDINARY_MESSAGE_WORKSPACE_REQUIRED');
+    argv.push('--ordinary-message', `--ordinary-workspace=${requiredText(ordinaryWorkspace, 'ORDINARY_MESSAGE_WORKSPACE', 4096)}`);
+  } else if (config.repositoryOnly || reviseRunId !== undefined) {
+    if (typeof repositoryWorkspace !== 'string' || !isAbsolute(repositoryWorkspace)) throw new Error('REPOSITORY_WORKSPACE_REQUIRED');
+    argv.push(`--repository-workspace=${requiredText(repositoryWorkspace, 'REPOSITORY_WORKSPACE', 4096)}`);
+  }
+  if (explicitRepositoryGoal !== undefined) {
+    if ((!config.repositoryOnly && !(reviseRunId && config.independentReviewRegistration))
+        || ordinaryMessage || !['explain', 'repair'].includes(explicitRepositoryGoal)) {
+      throw new Error('EXPLICIT_REPOSITORY_GOAL_INVALID');
+    }
+    argv.push(`--explicit-repository-goal=${explicitRepositoryGoal}`);
+  }
+  if (reviseRunId !== undefined) {
+    if (explicitRepositoryGoal !== 'repair' || !/^dsh_[0-9a-f]{32}$/u.test(reviseRunId)) throw new Error('REPOSITORY_REVISION_PARENT_INVALID');
+    argv.push(`--revise-run-id=${reviseRunId}`);
+    if (revisionConfig) argv.push(`--revision-template-sha256=${revisionConfig.sha256}`);
+  }
   // 为什么要有它：会话与turn标识只用于关联记录，不能混入用户正文或被解释成执行参数。
   for (const [flag, value] of [['conversation-id', conversationId], ['clarification-for', clarificationFor], ['routing-turn-id', turnId]]) {
     if (value !== undefined) {
@@ -399,8 +447,8 @@ export async function naturalRequestBackend(config, { description, activeRunId, 
     if (activeRunId === undefined || !isAbsolute(parentExecutionConfig)) throw new Error('PARENT_EXECUTION_CONFIG_INVALID');
     argv.push(`--parent-execution-config=${parentExecutionConfig}`);
   }
-  if (config.findingsContinuationConfigPath) argv.push(`--findings-allocation-config=${config.findingsContinuationConfigPath}`);
-  if (config.deliveryRoot) argv.push(`--followup-delivery-root=${config.deliveryRoot}`);
+  if (!explicitRepositoryGoal && config.findingsContinuationConfigPath) argv.push(`--findings-allocation-config=${config.findingsContinuationConfigPath}`);
+  if (!explicitRepositoryGoal && config.deliveryRoot) argv.push(`--followup-delivery-root=${config.deliveryRoot}`);
   const result = JSON.parse(await runBackend({ ...selected, timeoutMs: config.runTimeoutMs }, argv,
     { signal, input: description, operation: 'NATURAL_REQUEST', acceptedExitCodes: [0, 1, 2] }));
   if (!result || typeof result.status !== 'string') throw new Error('RUN_CONTRACT_INVALID');
@@ -431,7 +479,7 @@ export function renderExecution(result, backendEntry = 'run-request') {
     'model_call_count', 'model_call_budget', 'graph_invoked', 'actual_write_performed',
     'canonical_source_unchanged', 'blockers', 'reason', 'stopped_before', 'diff_hash',
     'unified_diff', 'human_semantic_decision_binding', 'approval_recorded', 'artifacts', 'execution_trace',
-    'continuation_root', 'request_interpretation_revision'];
+    'continuation_root', 'request_interpretation_revision', 'explanation', 'explanation_ref', 'outcome_summary_ref'];
   const shown = Object.fromEntries(fields.filter(key => key in result).map(key => [key, result[key]]));
   if (result.product_execution_result) shown.product_execution_result = {
     execution_disposition: result.product_execution_result.execution_disposition,
@@ -439,12 +487,95 @@ export function renderExecution(result, backendEntry = 'run-request') {
     blockers: result.product_execution_result.blockers,
   };
   return JSON.stringify({
-    display_notice: `已调用原Mod Agent的${backendEntry}入口。下方保留原后端结果；模型调用、验证和停止原因以该结果为准。未自动批准、部署或启动游戏。`,
+    display_notice: `RepoForge Agent 已通过 ${backendEntry} 执行请求。可在下方结果中核对模型调用、验证和停止原因。`,
     backend_entry: backendEntry,
     original_result_path: result.continuation_root || result.run_root
       ? join(result.continuation_root ?? result.run_root, 'run_result.json') : null,
     result: shown,
   }, null, 2);
+}
+
+function renderRepositoryExplanation(result) {
+  const explanation = result?.explanation;
+  if (result?.status !== 'explained' || explanation?.schema !== 'task-agent-explanation.v2'
+      || typeof explanation.answer !== 'string' || typeof explanation.verification_label !== 'string') return null;
+  // 为什么要有它：先展示验证范围，折叠卡片也能区分登记复现和仅凭源码的解释。
+  const verification = explanation.verification_status === 'verified'
+    ? `${explanation.verification_label}（仅限所列源码版本和本次登记复现）`
+    : explanation.verification_label;
+  const lines = [verification];
+  const reproduction = explanation.reproduction;
+  if (explanation.verification_status === 'verified' && typeof reproduction?.result === 'string') {
+    // 为什么要有它：复现工具返回的实际观察需可与模型随后给出的原因说明逐项核对。
+    if (typeof reproduction.operation === 'string') lines.push(`复现操作 ${reproduction.operation}`);
+    lines.push(`运行结果 ${reproduction.result}`);
+  }
+  lines.push('', '仓库解释', explanation.answer);
+  if (Array.isArray(explanation.evidence) && explanation.evidence.length) {
+    lines.push('', '源码依据');
+    for (const fact of explanation.evidence) {
+      const { start_line: first, end_line: last } = fact.line_window ?? {};
+      lines.push(`- ${fact.path}${Number.isInteger(first) && Number.isInteger(last) ? `（第 ${first}–${last} 行）` : ''}`);
+    }
+  }
+  if (Array.isArray(explanation.reproduction?.reports) && explanation.reproduction.reports.length) {
+    lines.push('', '复现报告');
+    for (const report of explanation.reproduction.reports) {
+      lines.push(`- ${report.name}${report.artifact_ref?.path ? ` · ${report.artifact_ref.path}` : ''}`);
+    }
+  }
+  if (result.run_id) lines.push('', `任务 ${result.run_id}`);
+  if (explanation.source_revision_ref) lines.push(`源码版本 ${explanation.source_revision_ref}`);
+  if (result.explanation_ref?.path) lines.push(`答复原件 ${result.explanation_ref.path}`);
+  return lines.join('\n');
+}
+
+function webUserPrompt(messages) {
+  if (!Array.isArray(messages) || messages.length !== 1) return null;
+  const [message] = messages;
+  if (message?.role !== 'user' || message.source?.kind !== 'user' || typeof message.source.rpcId !== 'string'
+      || !message.source.rpcId || !Array.isArray(message.content) || !message.content.length
+      || message.content.some(block => block?.type !== 'text' || typeof block.text !== 'string')) return null;
+  const description = message.content.map(block => block.text).join('');
+  if (!description.trim() || description.includes('\0') || Buffer.byteLength(description, 'utf8') > 32768) return null;
+  return { description, rpcId: message.source.rpcId };
+}
+
+function conversationKey(sessionId) {
+  return `conversation_${createHash('sha256').update(sessionId).digest('hex')}`;
+}
+
+function latestDisplayedCandidate(events) {
+  const commands = new Map();
+  let displayed = null;
+  for (const event of events) {
+    const data = event.data;
+    if (event.type === 'command/run' && data.name === 'repo' && data.source?.kind === 'user') {
+      commands.set(data.commandId, (data.args ?? '').trim());
+    } else if (event.type === 'repoforge/job-result') {
+      displayed = null;
+    } else if (event.type === 'command/done' && commands.has(data.commandId)) {
+      const input = commands.get(data.commandId);
+      if (/^--review(?:\s|$)/u.test(input)) {
+        const match = /^补丁审阅 · (dsh_[0-9a-f]{32})\n候选版本 (v2\/candidate\/[a-f0-9]{64}\.json)(?:\n|$)/u.exec(data.text ?? '');
+        displayed = match ? {run:match[1],candidate:match[2]} : null;
+      } else if (/^仓库(?:修复|任务) · /u.test(data.text ?? '') || /^--(?:repair|revise|background)(?:\s|$)/u.test(input)) {
+        displayed = null;
+      }
+    }
+  }
+  return displayed;
+}
+
+function latestMaintainerDecision(events, opened, diff, conversation) {
+  for (const event of events.slice().reverse()) {
+    if (event.type !== 'command/done' || event.data.kind !== 'success' ||
+        !event.data.text?.startsWith('维护者审阅决定（仅记录）\n')) continue;
+    const item = JSON.parse(event.data.text.split('\n').slice(1).join('\n'));
+    if (item.schema === 'repository-maintainer-decision.v1' && item.command_id === event.data.commandId &&
+        item.run_id === opened.run && item.candidate_ref === opened.candidate && item.diff_sha256 === diff &&
+        item.conversation_id === conversation) return item;
+  }
 }
 
 export async function inspectPublicRun(config, { runId, signal }) {
@@ -646,13 +777,21 @@ export function renderResult(data, runId) {
 
 export function apply(ctx, configuration) {
   const config = validateConfig(configuration);
+  const background = repositoryBackground(ctx, config, conversationKey);
+  // 为什么要有它：仓库会话只公布当前产品入口，历史 Mod 宿主仍保留原命令及授权语义。
+  const registerLegacy = definition => { if (!config.repositoryOnly) ctx.commands.register(definition); };
   const displayed = new WeakMap();
   const displayedDelivery = new WeakMap();
   const displayedObservation = new WeakMap();
   const displayedRuntime = new WeakMap();
   const displayedContinuation = new WeakMap();
   const naturalTaskContext = new WeakMap();
+  const displayedReviews = new WeakMap();
+  const activeRepositoryRequests = new WeakMap();
   const naturalConversationContext = new WeakMap();
+  const ordinaryInputs = new WeakMap();
+  const seenWebPrompts = new WeakMap();
+  if (config.ordinaryMessages && typeof ctx.commands.execute !== 'function') throw new Error('ORDINARY_MESSAGES_UNSUPPORTED');
   let executionRunning = false;
   const completedRunBindings = new Map(); // UI selection only; Python revalidates every query/review.
   let mostRecentRun;
@@ -681,10 +820,28 @@ export function apply(ctx, configuration) {
     }
     return { record, attempts, delivery };
   }
-  // DSH's stock loop provides the session factory. Keep that factory while
-  // rejecting its model steps; human commands use the separate commands path.
-  ctx.on('agent/pre-step', async () => ({ kind: 'reject' }));
-  ctx.commands.register({ name: 'mod-continue', description: '查原任务完整原因链，准备初始Findings纠正输入并继承预算；不调用模型。',
+  // 为什么要有它：只消费宿主 Web Prompt 的用户输入，复用实际命令事件展示结果，不让 DSH 的模型步骤自行派发任务。
+  ctx.on('agent/pre-step', async ({ agent, messages, signal } = {}) => {
+    const rejected = { kind: 'reject' };
+    if (!config.ordinaryMessages || typeof agent?.id !== 'string' || !agent.id || !signal || signal.aborted) return rejected;
+    const prompt = webUserPrompt(messages);
+    if (!prompt || ordinaryInputs.has(agent)) return rejected;
+    let seen = seenWebPrompts.get(agent);
+    if (!seen) seenWebPrompts.set(agent, seen = new Set());
+    const turnId = `prompt_${createHash('sha256').update(prompt.rpcId).digest('hex')}`;
+    if (seen.has(turnId)) return rejected;
+    seen.add(turnId);
+    // 为什么要有它：工作目录来自 DSH 创建会话时固化的 header，不能由消息正文或模型替换。
+    const input = { description: prompt.description, signal, turnId, workspace: agent.session?.header?.cwd };
+    ordinaryInputs.set(agent, input);
+    try {
+      await ctx.commands.execute(agent, `/repo ${prompt.description}`, [], signal);
+    } finally {
+      if (ordinaryInputs.get(agent) === input) ordinaryInputs.delete(agent);
+    }
+    return rejected;
+  });
+  registerLegacy({ name: 'mod-continue', description: '查原任务完整原因链，准备初始Findings纠正输入并继承预算；不调用模型。',
     input: { hint: '<原任务run_id>' },
     async handler({ rawInput, signal, agent }) {
       const pending = {};
@@ -705,7 +862,7 @@ export function apply(ctx, configuration) {
         return { kind: 'error', text: `${code}：未获得合法续接输入，未调用模型或改写历史。` };
       }
     } });
-  ctx.commands.register({ name: 'mod-resume', description: '批准本会话显示的阶段分配和调用范围，续接原Findings并进入原Graph；不自动Apply。',
+  registerLegacy({ name: 'mod-resume', description: '批准本会话显示的阶段分配和调用范围，续接原Findings并进入原Graph；不自动Apply。',
     input: { hint: '<审查人姓名>' },
     async handler({ rawInput, signal, agent }) {
       if (executionRunning) return { kind: 'error', text: 'RUN_ALREADY_ACTIVE' };
@@ -725,7 +882,7 @@ export function apply(ctx, configuration) {
         return { kind: 'error', text: `${code}：核对原任务的续接记录及已用额度，不会自动重跑。` };
       } finally { executionRunning = false; }
     } });
-  ctx.commands.register({ name: 'mod-observe',
+  registerLegacy({ name: 'mod-observe',
     description: '查看当前待答观察；在同一会话按显示顺序提交观察，直接结束原运行器等待。',
     input: { hint: '<留空查看；答复首行姓名，其后每项一行：通过/未通过/未观察 | 具体观察>' },
     async handler({ rawInput, signal, agent }) {
@@ -760,7 +917,7 @@ export function apply(ctx, configuration) {
         return { kind: 'error', text: `${code}：没有确认答复已提交，请核对待答观察与原运行状态。` };
       }
     } });
-  ctx.commands.register({ name: 'mod-investigate', description: '调查配置中选定的失败任务：材料、Plan、请求消费、判断、验证与执行六段；只读。',
+  registerLegacy({ name: 'mod-investigate', description: '调查配置中选定的失败任务：材料、Plan、请求消费、判断、验证与执行六段；只读。',
     input: { hint: '<留空使用已配置run_id>' },
     async handler({ rawInput, signal }) {
       try {
@@ -774,7 +931,7 @@ export function apply(ctx, configuration) {
       }
     } });
   for (const [name, action] of [['mod-remember', 'remember'], ['mod-memory', 'query']]) {
-    ctx.commands.register({ name, description: action === 'remember'
+    registerLegacy({ name, description: action === 'remember'
       ? '从配置中选定任务的已核验记录生成或更新事实型经验；不训练模型。'
       : '检索在当前配置条件下可用的任务经验，展示过滤与冲突；不调用模型。',
       input: { hint: action === 'query' ? '<检索问题>' : '<无需参数>' },
@@ -793,7 +950,7 @@ export function apply(ctx, configuration) {
     { name: 'mod-runs', description: '查看已配置Mod任务的运行记录，不调用模型或执行任务。' },
     { name: 'mod-status', description: '按已列出的run_id查看原后端状态；不把工具成功当作Mod完成。', input: { hint: '<run_id>' } },
   ]) {
-    ctx.commands.register({ ...command,
+    registerLegacy({ ...command,
       async handler({ rawInput, signal }) {
         try {
           const text = rawInput.trim();
@@ -817,7 +974,7 @@ export function apply(ctx, configuration) {
       },
     });
   }
-  ctx.commands.register({ name: 'mod-review',
+  registerLegacy({ name: 'mod-review',
     description: '查看该run_id自己的待审diff、原验证和当前源码差异；不批准或执行。',
     input: { hint: '<run_id>' },
     async handler({ rawInput, signal, agent }) {
@@ -848,7 +1005,7 @@ export function apply(ctx, configuration) {
     },
   });
   for (const decision of ['approve', 'reject']) {
-    ctx.commands.register({ name: `mod-${decision}`,
+    registerLegacy({ name: `mod-${decision}`,
       description: decision === 'approve'
         ? '批准本会话刚显示的精确diff与隔离目标，原后端重新核验后仅执行隔离Apply，停在Build前。'
         : '拒绝本会话刚显示的精确diff，不写源码或创建隔离副本。',
@@ -876,7 +1033,7 @@ export function apply(ctx, configuration) {
       },
     });
   }
-  ctx.commands.register({ name: 'mod-delivery',
+  registerLegacy({ name: 'mod-delivery',
     description: '核验已有任务，展示完整diff、正式构建与交付范围；不调用模型或执行修改。',
     input: { hint: '<原任务run_id>' },
     async handler({ rawInput, signal, agent }) {
@@ -900,7 +1057,7 @@ export function apply(ctx, configuration) {
     },
   });
   for (const [name, action, decision] of [['mod-deliver', 'deliver', 'approve'], ['mod-decline', 'reject', 'reject']]) {
-    ctx.commands.register({ name,
+    registerLegacy({ name,
       description: decision === 'approve' ? '明确批准本会话显示的diff及构建范围，沿原Graph隔离Apply、正式Build并保存交付副本；不调用模型或启动游戏。'
         : '拒绝本会话显示的修改，原后端记录决定，不写目标源码。',
       input: { hint: '<你的审查人姓名>' },
@@ -931,7 +1088,7 @@ export function apply(ctx, configuration) {
       },
     });
   }
-  ctx.commands.register({ name: 'mod-submit',
+  registerLegacy({ name: 'mod-submit',
     description: '提交自然语言需求，保存原后端准备结果与澄清项；不调用模型、不执行修改。',
     input: { hint: '<需求正文>' },
     async handler({ rawInput, signal }) {
@@ -944,7 +1101,7 @@ export function apply(ctx, configuration) {
       }
     },
   });
-  ctx.commands.register({ name: 'mod-deployment', description: '预览本次构建的DLL部署、游戏运行和恢复范围；不执行。',
+  registerLegacy({ name: 'mod-deployment', description: '预览本次构建的DLL部署、游戏运行和恢复范围；不执行。',
     input: { hint: '<任务run_id>' },
     async handler({ rawInput, signal, agent }) {
       try {
@@ -962,7 +1119,7 @@ export function apply(ctx, configuration) {
         return { kind: 'error', text: code };
       }
     } });
-  ctx.commands.register({ name: 'mod-deploy', description: '批准刚展示的部署及Runtime范围，由原本地后端执行并恢复。',
+  registerLegacy({ name: 'mod-deploy', description: '批准刚展示的部署及Runtime范围，由原本地后端执行并恢复。',
     input: { hint: '<审查人姓名>' },
     async handler({ rawInput, signal, agent }) {
       if (executionRunning) return { kind: 'error', text: 'RUN_ALREADY_ACTIVE' };
@@ -982,7 +1139,7 @@ export function apply(ctx, configuration) {
         return { kind: 'error', text: `${code}：未确认本次Runtime完成；核对原记录，不能据此重试或认定已恢复。` };
       } finally { executionRunning = false; }
     } });
-  ctx.commands.register({ name: 'mod-tasks', description: '列出执行目录中已记录的任务身份，重启后仍可查询。',
+  registerLegacy({ name: 'mod-tasks', description: '列出执行目录中已记录的任务身份，重启后仍可查询。',
     async handler({ rawInput, signal }) {
       try {
         if (rawInput.trim()) throw new Error('NO_ARGUMENTS_EXPECTED');
@@ -1001,22 +1158,168 @@ export function apply(ctx, configuration) {
         return { kind: 'error', text: code };
       }
     } });
-  ctx.commands.register({ name: 'mod', description: '用自然语言新建、修改或继续Mod任务。',
-    input: { hint: '<需求正文> | --task <run_id> -- <后续需求>' },
-    async handler({ rawInput, agent, signal }) {
+  if (config.repositoryOnly) ctx.commands.register({ name: 'repo-cancel', description: '停止本会话当前仓库任务。',
+    async handler({agent, rawInput}) {
+      if (rawInput?.trim()) return {kind: 'error', text: '请在当前会话单独使用 /repo-cancel。'};
+      const request = activeRepositoryRequests.get(agent);
+      if (!request) return {kind: 'success', text: '本会话没有由此宿主执行的任务。'};
+      request.controller.abort();
+      return {kind: 'success', text: await request.done};
+    } });
+  ctx.commands.register({ name: 'repo', description: '使用 RepoForge Agent 调查仓库、请求修改或继续已有任务。',
+    input: { hint: config.repositoryOnly ? '<需求正文> | --explain <需求> | --repair <需求> | --review | --revise <run_id> -- <返修意见> | --task <run_id> -- <后续需求>' +
+      (config.backgroundService ? ' | --background <后台修复需求> | --jobs' : '')
+      : '<需求正文> | --task <run_id> -- <后续需求>' },
+    async handler({ rawInput, agent, signal, commandId }) {
+      const ordinary = ordinaryInputs.get(agent) ?? null;
+      // 为什么要有它：有待处理的普通消息时只允许同一宿主调用消费一次，绑定不符不能退回手工命令派发。
+      if (ordinary) {
+        if (ordinary.consumed || ordinary.signal !== signal || signal.aborted || rawInput !== ` ${ordinary.description}`) {
+          return { kind: 'error', text: 'ORDINARY_MESSAGE_BINDING_INVALID' };
+        }
+        ordinary.consumed = true;
+      }
+      let repositoryWorkspace = config.repositoryOnly && !ordinary ? agent?.session?.header?.cwd : undefined;
+      if (config.repositoryOnly && !ordinary && (typeof repositoryWorkspace !== 'string' || !isAbsolute(repositoryWorkspace))) {
+        return { kind: 'error', text: 'REPOSITORY_WORKSPACE_REQUIRED' };
+      }
+      if (config.repositoryOnly && !ordinary && /^--(?:background|jobs)(?:\s|$)/u.test(rawInput.trimStart())) {
+        try { return await background(rawInput.trimStart(), agent, commandId); }
+        catch (error) { return {kind:'error',text:/^BACKGROUND_[A-Z0-9_]+$/u.test(error.message)
+          ? error.message : '后台请求状态未确认；请用 /repo --jobs 核对原提交。'}; }
+      }
       if (executionRunning) return { kind: 'error', text: 'RUN_ALREADY_ACTIVE' };
-      const selected = /^--task ([A-Za-z0-9][A-Za-z0-9_.-]*) -- ([\s\S]+)$/u.exec(rawInput);
-      if (rawInput.startsWith('--task') && !selected) return { kind: 'error', text: 'NEW_PROJECT_RUN_ID_INVALID' };
+      // 为什么要有它：DSH 保留命令分隔空白，只有手工 /repo 解析任务选择；普通消息正文始终完整送路由。
+      const selector = ordinary ? '' : rawInput.trimStart();
+      let continuation;
+      if (config.repositoryOnly && ordinary && /^接着改这一版[。！!]?$/u.test(ordinary.description.trim())) {
+        // 为什么要有它：指代上一版时必须用原生会话所展示的候选与宿主原件对齐，避免重开后新建无关任务。
+        const events = agent.session?.ownEvents?.() ?? [];
+        const opened = latestDisplayedCandidate(events);
+        if (!opened) return {kind:'success',text:'请先在这个会话用 /repo --review 打开要继续的候选，再告诉我是否返修。'};
+        executionRunning = true;
+        try {
+          const args = ['-B','-m','scripts.dsh_repository_review',`--template=${config.newTaskConfigPath ?? config.executionConfigPath}`,
+            `--conversation-id=${conversationKey(agent.id)}`,`--workspace=${ordinary.workspace}`,`--run-id=${opened.run}`];
+          const value = JSON.parse(await runBackend({...config,timeoutMs:Math.max(config.timeoutMs,300000)},args,
+            {signal,operation:'REVIEW'}));
+          if (value?.read_only !== true || value.conversation_id !== conversationKey(agent.id) ||
+              value.review?.run_id !== opened.run || value.review.candidate_ref !== opened.candidate) {
+            return {kind:'error',text:'保存的审阅与当前候选不一致，请先重新审阅。'};
+          }
+          const priorDecision = latestMaintainerDecision(events, opened, value.review.diff_ref.sha256, conversationKey(agent.id));
+          if (value.review.public_check_status !== 'behavior_failed' || ['accept','defer'].includes(priorDecision?.decision)) {
+            return {kind:'success',text:`原候选 ${opened.candidate}，公开检查 ${value.review.public_check_status}。` +
+              (priorDecision ? `原维护者决定 ${priorDecision.decision}。` : '') +
+              `本轮已找回该版本。可用 /repo --review ${opened.run} 查看完整结果，或说明新的业务要求。`};
+          }
+          continuation = [null, opened.run, ordinary.description];
+        } catch {return {kind:'error',text:'未能核实这份原会话候选，请先重新打开审阅。'};}
+        finally { executionRunning = false; }
+      }
+      const selected = /^--task ([A-Za-z0-9][A-Za-z0-9_.-]*) -- ([\s\S]+)$/u.exec(selector);
+      if (selector.startsWith('--task') && !selected) return { kind: 'error', text: 'NEW_PROJECT_RUN_ID_INVALID' };
+      const explicit = config.repositoryOnly ? /^--(explain|repair)[ \t]([\s\S]+)$/u.exec(selector) : null;
+      const revise = continuation ?? /^--revise (dsh_[0-9a-f]{32}) -- ([\s\S]+)$/u.exec(selector);
+      if (/^--revise(?:\s|$)/u.test(selector)) {
+        if ((!config.repositoryOnly && !config.independentReviewRegistration) || !revise?.[2].trim()) {
+          return {kind: 'error', text: '请使用 /repo --revise <本会话的修复任务编号> -- <返修意见>。'};
+        }
+        repositoryWorkspace = agent?.session?.header?.cwd;
+      }
+      if (continuation) repositoryWorkspace = ordinary.workspace;
+      const explicitSubmission = Boolean(explicit || revise);
+      const explicitRepositoryGoal = revise ? 'repair' : explicit?.[1];
+      if (config.repositoryOnly && /^--(?:explain|repair)(?:\s|$)/u.test(selector) && !explicit?.[2].trim()) {
+        return { kind: 'error', text: '请在 --explain 或 --repair 后提供完整需求。' };
+      }
+      if (explicitSubmission && (typeof commandId !== 'string' || !commandId || typeof agent?.id !== 'string' || !agent.id)) {
+        return { kind: 'error', text: 'EXPLICIT_REPOSITORY_COMMAND_IDENTITY_REQUIRED' };
+      }
       const canRemember = agent !== null && ['object', 'function'].includes(typeof agent);
       const remembered = canRemember ? naturalTaskContext.get(agent) : undefined;
+      if ((config.repositoryOnly || config.independentReviewRegistration) && /^--decision(?:\s|$)/u.test(selector)) {
+        const chosen = /^--decision\s+(dsh_[0-9a-f]{32})\s+([0-9a-f]{64})\s+(accept|revise|defer)\s+--\s+([\s\S]{1,4000})$/u.exec(selector.trim());
+        if (!chosen || !chosen[4].trim()) return {kind:'error',text:'请在已打开的审阅卡上复制决定命令，填写决定与理由／自行补查的材料。'};
+        const opened = displayedReviews.get(agent);
+        if (!opened || opened.agentId !== agent?.id || opened.workspace !== agent?.session?.header?.cwd ||
+            opened.runId !== chosen[1] || opened.candidateHash !== chosen[2]) {
+          return {kind:'error',text:'请先在当前会话重新打开这份候选的审阅卡。'};
+        }
+        const record = {schema:'repository-maintainer-decision.v1', command_id:commandId, run_id:opened.runId,
+          candidate_ref:opened.candidateRef, diff_sha256:opened.diffHash, conversation_id:conversationKey(agent.id),
+          card_returned_at:opened.returnedAt, decision_received_at:new Date().toISOString(),
+          decision:chosen[3], reason_and_additional_checks:chosen[4].trim(), active_review_seconds:null};
+        // 为什么要有它：决定留在 DSH 原生会话记录中，候选版本明确，阅读时长必须另测。
+        return {kind:'success',text:'维护者审阅决定（仅记录）\n'+JSON.stringify(record)};
+      }
+      if ((config.repositoryOnly || config.independentReviewRegistration) && /^--review(?:\s|$)/u.test(selector)) {
+        const chosen = /^--review(?:\s+(dsh_[0-9a-f]{32})(?:\s+([0-9a-f]{64}))?)?$/u.exec(selector.trim());
+        if (!chosen) return {kind: 'error', text: '请使用 /repo --review 或 /repo --review <本会话修复任务编号> [候选哈希]。'};
+        const cwd = agent?.session?.header?.cwd;
+        if (typeof cwd !== 'string' || !isAbsolute(cwd)) return { kind: 'error', text: 'REPOSITORY_WORKSPACE_REQUIRED' };
+        const currentChat = typeof agent?.id === 'string' && agent.id ? conversationKey(agent.id) : undefined;
+        const lookup = Boolean(chosen[1]) || !remembered?.executionConfigPath ||
+          (currentChat !== undefined && remembered.conversationId !== currentChat);
+        const requested = chosen[1] ?? (lookup ? undefined : remembered.runId);
+        const args = ['-B', '-m', 'scripts.dsh_repository_review', `--workspace=${cwd}`];
+        if (requested) args.push(`--run-id=${requested}`);
+        if (chosen[2]) args.push(`--candidate-ref=v2/candidate/${chosen[2]}.json`);
+        if (lookup) {
+          if (typeof agent?.id !== 'string' || !agent.id) return {kind:'error',text:'本会话尚无可审阅的修复任务。'};
+          args.push(`--template=${config.newTaskConfigPath ?? config.executionConfigPath}`, `--conversation-id=${conversationKey(agent.id)}`);
+        } else {
+          args.push(`--execution-config=${remembered.executionConfigPath}`);
+          if (typeof agent.id === 'string' && remembered.routeId) {
+            args.push(`--conversation-id=${conversationKey(agent.id)}`, `--route-id=${remembered.routeId}`);
+          }
+        }
+        const reg = config.independentReviewRegistration;
+        if (reg) args.push(`--registration-path=${reg.path}`, `--registration-sha256=${reg.sha256}`);
+        try {
+          // 为什么要有它：完整审阅须重核源码、SDK 产物与报告，使用有界的任务读取时间窗。
+          const reviewTimeoutMs = Math.max(config.timeoutMs, Math.min(config.runTimeoutMs, 300000));
+          const value = JSON.parse(await runBackend({...config,timeoutMs:reviewTimeoutMs}, args, {signal, operation: 'REVIEW', acceptedExitCodes: [0, 2]}));
+          if (value.error) return {kind: 'error', text: value.error};
+          const bound = value.review?.run_id;
+          if (value.read_only !== true || !bound || (requested && bound !== requested)
+              || (lookup && (value.conversation_id !== conversationKey(agent.id) || !/^route_[0-9a-f]{32}$/u.test(value.route_id)))) throw new Error('REVIEW_IDENTITY_CHANGED');
+          const candidate = /^v2\/candidate\/([0-9a-f]{64})\.json$/u.exec(value.review.candidate_ref);
+          const decisionHelp = [];
+          if (candidate && currentChat && canRemember && /^dsh_[0-9a-f]{32}$/u.test(bound)) {
+            const prior = displayedReviews.get(agent);
+            const same = prior?.agentId === agent.id && prior?.workspace === cwd && prior?.runId === bound &&
+              prior?.candidateRef === value.review.candidate_ref && prior?.diffHash === value.review.diff_ref.sha256;
+            displayedReviews.set(agent,{agentId:agent.id,workspace:cwd,runId:bound,candidateHash:candidate[1],
+              candidateRef:value.review.candidate_ref,diffHash:value.review.diff_ref.sha256,
+              returnedAt:same ? prior.returnedAt : new Date().toISOString()});
+            decisionHelp.push(`记录审阅意见：/repo --decision ${bound} ${candidate[1]} accept|revise|defer -- 理由及自行补查`);
+          }
+          return {kind: value.independent.status === 'failed' ? 'error' : 'success',
+            text: [`补丁审阅 · ${bound}`, `候选版本 ${value.review.candidate_ref}`,
+              ...repairReviewLines(value.review, value.independent, value.historical_baseline), ...decisionHelp].join('\n')};
+        } catch (error) {
+          if (error.message === 'REVIEW_TIMEOUT') return {kind:'error',text:'审阅资料核验超时。可在本会话重试只读审阅。'};
+          return {kind: 'error', text: '无法核验当前修复的审阅资料。'};
+        }
+      }
       let conversation = canRemember ? naturalConversationContext.get(agent) : undefined;
       // 为什么要有它：澄清答复须回到同一会话的问题，其它会话不能继承这个待答问题。
       if (canRemember && !conversation) {
-        conversation = { id: `conversation_${randomUUID()}`, pending: undefined, retry: undefined };
+        conversation = { id: typeof agent.id === 'string' && agent.id ? conversationKey(agent.id) : `conversation_${randomUUID()}`,
+          pending: undefined, retry: undefined };
         naturalConversationContext.set(agent, conversation);
       }
-      const activeRunId = selected?.[1] ?? remembered?.runId;
+      const activeRunId = explicitSubmission ? undefined : selected?.[1] ?? remembered?.runId;
       let parentExecutionConfig = activeRunId === remembered?.runId ? remembered?.executionConfigPath : undefined;
+      let endCancellation;
+      let cancellationResult = '该请求已返回；已发生的效果请查阅任务记录。';
+      if (canRemember && config.repositoryOnly) {
+        const controller = new AbortController();
+        const done = new Promise(resolve => { endCancellation = resolve; });
+        activeRepositoryRequests.set(agent, {controller, done});
+        signal = signal ? AbortSignal.any([signal, controller.signal]) : controller.signal;
+      }
       executionRunning = true;
       try {
         if (selected && parentExecutionConfig === undefined) {
@@ -1025,36 +1328,60 @@ export function apply(ctx, configuration) {
           if (!record.execution_config_path) throw new Error('TASK_ORIGINAL_CONFIG_REQUIRED');
           parentExecutionConfig = record.execution_config_path;
         }
-        const description = selected?.[2] ?? rawInput;
-        const retryKey = JSON.stringify([description, activeRunId, parentExecutionConfig]);
+        const description = ordinary?.description ?? selected?.[2] ?? revise?.[2] ?? explicit?.[2] ?? rawInput;
+        const retryKey = JSON.stringify([description, activeRunId, parentExecutionConfig, ordinary !== null, explicitRepositoryGoal, revise?.[1]]);
         // 为什么要有它：后端响应丢失后重试保留同一turn身份，不能重复创建工程；不同用户提交仍保留独立原文。
         const submission = conversation?.retry?.key === retryKey ? conversation.retry : {
-          key: retryKey, turnId: randomUUID(), clarificationFor: conversation?.pending,
+          key: retryKey, turnId: continuation ? ordinary.turnId : explicitSubmission ? `command_${createHash('sha256').update(commandId).digest('hex')}` : ordinary?.turnId ?? randomUUID(),
+          clarificationFor: explicitSubmission ? undefined : conversation?.pending,
         };
         if (conversation) conversation.retry = submission;
         const result = await naturalRequestBackend(config,
           { description, activeRunId, parentExecutionConfig, signal,
+            ordinaryMessage: ordinary !== null && !continuation,
+            ordinaryWorkspace: continuation ? undefined : ordinary?.workspace,
+            repositoryWorkspace, explicitRepositoryGoal, reviseRunId: revise?.[1],
             ...(conversation ? { conversationId: conversation.id, turnId: submission.turnId,
               clarificationFor: submission.clarificationFor } : {}) });
+        if (result.reason === 'EXPLICIT_REPOSITORY_GOAL_PENDING_CLARIFICATION') {
+          return { kind: 'error', text: '当前会话还有待回答的问题。请先回答，或在同一仓库的新会话中用显式命令开始新任务。' };
+        }
+        const chat = result.status === 'chat_reply';
+        // 为什么要有它：展示闲聊答复须沿用后端未派发的事实，不能把产品结果包装成普通回复。
+        if (chat && (!ordinary || typeof result.reply !== 'string' || !result.reply.trim()
+            || result.product_owner_invoked !== false || result.product_execution_started !== false || result.product_result)) {
+          throw new Error('ORDINARY_CHAT_RESULT_INVALID');
+        }
         if (conversation) {
           if (!['routing_indeterminate', 'dispatch_failed'].includes(result.status)) {
-            conversation.pending = result.status === 'needs_clarification' ? result.clarification_id ?? result.route_id : undefined;
+            if (!chat) conversation.pending = result.status === 'needs_clarification' ? result.clarification_id ?? result.route_id : undefined;
             conversation.retry = undefined;
           }
         }
+        // 为什么要有它：路由直接回复时没有读取仓库，正文里的技术判断需要明确其证据状态。
+        if (chat) return { kind: 'success',
+          text: `本轮未检查仓库。\n如需核查，可发送 /repo <任务>。\n\n${result.reply}` };
         const product = result.product_result;
         if (product?.run_id) {
-          bindPublicResult(product);
+          if (!config.repositoryOnly) bindPublicResult(product);
           // 为什么要有它：当前工程仅在同一用户会话延续，不能把其它会话最近的运行当作目标。
-          if (canRemember) naturalTaskContext.set(agent, { runId: product.run_id,
+          if (canRemember) naturalTaskContext.set(agent, { runId: product.run_id, routeId: result.route_id,
+            conversationId: conversation?.id,
             executionConfigPath: result.execution_config_path ?? parentExecutionConfig ?? config.newTaskConfigPath ?? config.executionConfigPath });
         }
         const failed = ['routing_failed', 'routing_rejected', 'routing_indeterminate', 'dispatch_failed', 'DSH_INPUT_ERROR', 'blocked', 'partial',
-          'domain_blocked', 'platform_blocked'].includes(result.status);
+          'domain_blocked', 'platform_blocked'].includes(repositoryOutcomeStatus(result.status));
         if (result.reason === 'CLARIFICATION_ALREADY_RESOLVED_NEW_INPUT') {
-          return { kind: 'error', text: '上次澄清已经处理，这段更正尚未执行。请将更正作为新需求发送，或先查看 /mod-tasks。' };
+          const continuation = config.repositoryOnly ? '' : '，或先查看 /mod-tasks';
+          return { kind: 'error', text: `上次澄清已经处理，这段更正尚未执行。请将更正作为新需求发送${continuation}。` };
         }
         if (result.status === 'needs_clarification') return { kind: 'success', text: result.question };
+        const explanation = config.ordinaryMessages && result.status === 'explained' ? renderRepositoryExplanation(product) : null;
+        if (explanation !== null) return { kind: failed ? 'error' : 'success', text: explanation };
+        if (config.repositoryOnly || config.ordinaryMessages) {
+          const outcome = renderRepositoryOutcome(result);
+          if (outcome !== null) return { kind: failed ? 'error' : 'success', text: outcome };
+        }
         const shown = { status: result.status, selection: result.decision, reason: result.reason,
           routing_usage: result.routing_usage, budget: result.budget, record_path: result.routing_record_path,
           cumulative_routing_usage: result.cumulative_routing_usage,
@@ -1063,12 +1390,19 @@ export function apply(ctx, configuration) {
         return { kind: failed ? 'error' : 'success', text: JSON.stringify(shown, null, 2) };
       } catch (error) {
         const code = /^[A-Z_]+$/u.test(error.message) ? error.message : 'NATURAL_REQUEST_FAILED';
+        if (code.endsWith('_CANCELLED')) cancellationResult = '宿主已停止本次后端请求。此前的工具执行及其效果需核对任务记录。';
         return { kind: 'error', text: code };
-      } finally { executionRunning = false; }
+      } finally {
+        executionRunning = false;
+        if (endCancellation) {
+          activeRepositoryRequests.delete(agent);
+          endCancellation(cancellationResult);
+        }
+      }
     } });
-  for (const commandName of ['mod-run', 'mod-new']) ctx.commands.register({ name: commandName,
+  for (const commandName of ['mod-run', 'mod-new']) registerLegacy({ name: commandName,
     description: commandName === 'mod-new' ? '自动创建独立任务、配置和目录，按新任务配置调用原Agent；停在原批准边界。'
-      : '按已配置的本地模型、工程和预算实际执行需求，调用原Mod Agent并停在原批准边界。',
+      : '由 RepoForge Agent 使用已配置的本地模型、工程和预算执行需求，并在需要批准时停止。',
     input: { hint: commandName === 'mod-new' ? '--independent <显示名> -- <需求正文> | --preview <run_id> | --start <run_id> | <现有项目需求>' : '<需求正文>' },
     async handler({ rawInput, signal }) {
       if (commandName === 'mod-new' && rawInput.trim().startsWith('--')) {

@@ -28,6 +28,18 @@ class AgentPayload(BaseModel):
     conversation_id: StrictStr | None = Field(default=None, pattern=r"^[A-Za-z0-9_-]{1,128}$")
     turn_id: StrictStr | None = Field(default=None, pattern=r"^[A-Za-z0-9_-]{1,128}$")
     clarification_for: StrictStr | None = Field(default=None, pattern=r"^route_[a-f0-9]{32}$")
+    repository_repair_profile_sha256: StrictStr | None = Field(default=None, pattern=r"^[a-f0-9]{64}$")
+    repository_investigation_run_id: StrictStr | None = Field(default=None, pattern=r"^dsh_[a-f0-9]{32}$")
+
+    @model_validator(mode="after")
+    def background_repair_scope(self):
+        if self.repository_investigation_run_id and not self.repository_repair_profile_sha256:
+            raise ValueError("A repository investigation must be bound to a background repair")
+        if self.repository_repair_profile_sha256 and (
+            not self.conversation_id or not self.turn_id or self.clarification_for
+        ):
+            raise ValueError("Repository repair requires a chat and turn identity")
+        return self
 
 
 class JobSubmission(BaseModel):

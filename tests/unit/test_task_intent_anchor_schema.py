@@ -6,6 +6,7 @@ from jsonschema import Draft7Validator
 
 from src.mod_agent.planning.clarified_request import ANCHOR_PROTOCOL, user_units
 from src.mod_agent.planning.task_intent import ASSESSMENT_FIELDS, ANCHOR_SCHEMA_VERSION, intent_schema as _intent_schema
+from src.mod_agent.planning.task_intent import select_task_intent
 from scripts import dsh_request_routing as routing
 from tests.unit import test_clarification_routing as routing_tests
 from tests.unit.test_clarification_routing import call
@@ -128,3 +129,14 @@ def test_single_turn_v3_schema_has_no_anchor_branches():
     schema = intent_schema(CONTEXT)
     assert "oneOf" not in schema and set(schema["required"]) == {"assessment", "decision"}
     assert "execution_start_anchors" not in schema["properties"]
+
+
+def test_echoed_project_name_does_not_authorize_a_name_anchor(tmp_path):
+    context = {**CONTEXT, "projects": [{"id": "existing", "name": "s"}], "delivery_goal_enabled": True}
+    value = native("modify_project", [anchor(user_units(TURNS)[0], "project_name")])
+    value["assessment"]["catalogue_roles"]["existing"] = "current_target"
+    value["decision"].update(project_name="s", delivery_goal="explain")
+
+    with pytest.raises(ValueError, match="CLARIFIED_START_ANCHOR_EMPTY_FIELD"):
+        select_task_intent(description=TURNS[0]["content"], context=context, llm=Model(value),
+                           body_root=tmp_path, conversation_turns=TURNS, clarification_protocol=ANCHOR_PROTOCOL)

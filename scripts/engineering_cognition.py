@@ -510,7 +510,7 @@ def project_surfaces(root: Path) -> dict[str, Any]:
     project_scripts = _project_scripts(root)
     product_cli_implementation = _python_entrypoint(root, cli_path, "main")
     standard_mcp_implementation = _python_entrypoint(root, server_path, "main")
-    product_cli_package_entry = project_scripts.get("mod-agent")
+    product_cli_package_entry = project_scripts.get("repoforge-agent", project_scripts.get("mod-agent"))
     standard_mcp_package_entry = project_scripts.get("mcp-server")
     return {
         "scope": "registered_entry_surfaces_not_all_internal_apis",
@@ -793,57 +793,87 @@ def project_workflow(root: Path) -> dict[str, Any]:
     }
 
 
-def _artifact_contract_rows(root: Path) -> list[dict[str, Any]]:
-    path = root / "src/mod_agent/artifacts/registry.py"
+def _legacy_contracts(path: Path) -> list[tuple[int, dict[str, Any]]]:
+    """Read historical inline declarations without importing a historical checkout."""
     module = _parse_python(path)
-    function = next(
-        (
-            node
-            for node in module.body
-            if isinstance(node, ast.FunctionDef) and node.name == "default_artifact_contracts"
-        ),
-        None,
-    )
-    if function is None:
-        return []
-    rows: list[dict[str, Any]] = []
-    for call in ast.walk(function):
-        if not isinstance(call, ast.Call) or not isinstance(call.func, ast.Name):
+    functions = {n.name: n for n in module.body if isinstance(n, ast.FunctionDef)}
+    function = functions.get("_default_contracts") or functions.get("default_artifact_contracts")
+    if not (function and isinstance(function.body[-1], ast.Return)
+            and isinstance(function.body[-1].value, (ast.Tuple, ast.List))):
+        raise EngineeringCognitionError(f"Missing definitions.py or unsupported legacy registry: {path}")
+    returned = function.body[-1].value.elts
+    literals: dict[str, Any] = {}
+    factories: dict[str, dict[str, Any]] = {"ArtifactContract": {}}
+    for statement in function.body:
+        if not isinstance(statement, ast.Assign) or len(statement.targets) != 1:
             continue
-        if call.func.id != "ArtifactContract":
+        name, value = statement.targets[0], statement.value
+        if not isinstance(name, ast.Name):
             continue
-        values = {
-            keyword.arg: _static_value(keyword.value) for keyword in call.keywords if keyword.arg
-        }
-        artifact_type = values.get("artifact_type")
-        schema_version = values.get("schema_version")
-        producer_stage = values.get("producer_stage")
-        consumer_stages = values.get("consumer_stages")
-        if not (
-            isinstance(artifact_type, str)
-            and isinstance(schema_version, str)
-            and isinstance(producer_stage, str)
-            and isinstance(consumer_stages, frozenset)
+        factories.pop(name.id, None)
+        literals[name.id] = literals.get(value.id) if isinstance(value, ast.Name) else _static_value(value)
+        if (
+            isinstance(value, ast.Call)
+            and isinstance(value.func, ast.Name) and value.func.id == "partial"
+            and len(value.args) == 1
+            and isinstance(value.args[0], ast.Name) and value.args[0].id == "ArtifactContract"
         ):
-            continue
-        required_upstream = values.get("required_upstream_artifacts") or frozenset()
-        exact_upstream = values.get("required_exact_revision_upstream_artifacts") or frozenset()
-        one_of = values.get("required_one_of_upstream_artifact_groups") or ()
-        rows.append(
-            {
-                "artifact_type": artifact_type,
-                "consumer_stages": sorted(consumer_stages),
-                "producer_stage": producer_stage,
-                "required_exact_revision_upstream_artifacts": sorted(exact_upstream),
-                "required_one_of_upstream_artifact_groups": sorted(
-                    [sorted(group) for group in one_of]
-                ),
-                "required_upstream_artifacts": sorted(required_upstream),
-                "schema_version": schema_version,
-                "source_ref": _source_ref(path, call.lineno, root),
-            }
-        )
-    return sorted(rows, key=lambda item: str(item["artifact_type"]))
+            factories[name.id] = {k.arg: _static_value(k.value) for k in value.keywords if k.arg}
+    entries = []
+    # 为什么要有它：检查历史返回序列中的每个成员，未识别的工厂不能被静默跳过。
+    for call in returned:
+        if not (isinstance(call, ast.Call) and isinstance(call.func, ast.Name)
+                and call.func.id in factories and not call.args and all(k.arg for k in call.keywords)):
+            raise EngineeringCognitionError(f"Unrecognized legacy artifact factory at {path}:{call.lineno}")
+        values = factories[call.func.id].copy()
+        for keyword in call.keywords:
+            value = keyword.value
+            if keyword.arg:
+                values[keyword.arg] = (
+                    literals.get(value.id) if isinstance(value, ast.Name) else _static_value(value)
+                )
+        if (not all(isinstance(values.get(k), str) for k in ("artifact_type", "schema_version", "producer_stage"))
+                or not isinstance(values.get("consumer_stages"), frozenset)
+                or any(values.get(k, ()) is None for k in (
+                    "required_upstream_artifacts", "required_exact_revision_upstream_artifacts",
+                    "required_one_of_upstream_artifact_groups"))):
+            raise EngineeringCognitionError(f"Unrecognized legacy artifact declaration at {path}:{call.lineno}")
+        entries.append((call.lineno, values))
+    if not entries or len(entries) != len({row["artifact_type"] for _, row in entries}):
+        raise EngineeringCognitionError(f"Empty or duplicate legacy artifact declarations: {path}")
+    return entries
+
+
+def _artifact_contract_rows(root: Path) -> list[dict[str, Any]]:
+    from src.mod_agent.artifact_catalog import CATALOG_FILE, parse_contracts
+
+    path = root / "src/mod_agent/artifacts" / CATALOG_FILE
+    # 为什么要有它：只有旧工作树才需解析工厂；当前声明有误时不得回退并展示部分结果。
+    entries: Sequence[tuple[int, Mapping[str, Any]]]
+    if path.exists():
+        try:
+            entries = parse_contracts(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            raise EngineeringCognitionError(f"Invalid artifact catalog: {exc}") from exc
+    else:
+        path = path.with_name("registry.py")
+        entries = _legacy_contracts(path)
+    rows = [
+        {
+            "artifact_type": row["artifact_type"],
+            "consumer_stages": sorted(row["consumer_stages"]),
+            "producer_stage": row["producer_stage"],
+            "required_exact_revision_upstream_artifacts": sorted(row.get("required_exact_revision_upstream_artifacts", ())),
+            "required_one_of_upstream_artifact_groups": sorted(
+                sorted(group) for group in row.get("required_one_of_upstream_artifact_groups", ())
+            ),
+            "required_upstream_artifacts": sorted(row.get("required_upstream_artifacts", ())),
+            "schema_version": row["schema_version"],
+            "source_ref": _source_ref(path, line, root),
+        }
+        for line, row in entries
+    ]
+    return sorted(rows, key=lambda item: item["artifact_type"])
 
 
 def project_artifacts(root: Path) -> dict[str, Any]:
@@ -933,7 +963,19 @@ def _text_refs_in_paths(root: Path, name: str, paths: Sequence[Path]) -> list[st
 
 def _actual_evidence(root: Path, entity_name: str | None = None) -> dict[str, Any]:
     artifact_root = root / "artifacts"
-    journals = sorted(artifact_root.rglob("actual_journal.json")) if artifact_root.is_dir() else []
+    journals: list[Path] = []
+    if artifact_root.is_dir():
+        # 为什么要有它：本地产物目录可由并行运行清理或替换；只读工程视图应
+        # 忽略一次消失的目录，而不能让历史临时文件阻断当前源码查询。
+        for directory, child_directories, filenames in os.walk(
+            artifact_root,
+            topdown=True,
+            onerror=lambda _error: None,
+        ):
+            child_directories.sort()
+            if "actual_journal.json" in filenames:
+                journals.append(Path(directory) / "actual_journal.json")
+        journals.sort()
     observed: list[tuple[str, Path, Mapping[str, Any]]] = []
     for path in journals:
         raw = _read_json(path)
@@ -1091,8 +1133,10 @@ def _symbol_connection(root: Path, name: str) -> dict[str, Any]:
 
 def _fresh_api_augmentation_wiring(root: Path) -> dict[str, Any]:
     """Index the existing cross-module callback chain; never execute providers."""
+    execution = "src/mod_agent/_cli_execution.py"
     paths = {name: root / relative for name, relative in {
-        "cli": "src/mod_agent/cli.py", "fresh": "src/mod_agent/fresh_coverage.py",
+        "cli": execution if (root / execution).is_file() else "src/mod_agent/cli.py",
+        "fresh": "src/mod_agent/fresh_coverage.py",
         "provider": "src/mod_agent/evidence/requirement_coverage_provider.py",
         "factories": "src/mod_agent/intelligent_evidence_only.py",
     }.items()}
@@ -1619,4 +1663,7 @@ def main(argv: Sequence[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
+    if not __package__:
+        # 为什么要有它：脚本直启与 -m 共用工具自身的解析器，不从被查询的工作树加载代码。
+        sys.path.insert(0, str(repository_root()))
     raise SystemExit(main())

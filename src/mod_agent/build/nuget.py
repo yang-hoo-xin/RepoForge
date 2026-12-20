@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import hashlib
 import os
+import shutil
 import subprocess
 import time
 from collections.abc import Callable
@@ -15,6 +16,21 @@ from typing import Any
 
 from src.mod_agent.build.adapter import BuildCommandResult, BuildProfile
 from src.mod_agent.errors import LocalEntryError
+
+
+def require_stage_space(destination: Path, stage: str) -> None:
+    """Enforce an optional operator-selected floor on the stage's actual output volume."""
+    configured = os.environ.get("REPOFORGE_SDK_MIN_FREE_BYTES")
+    if configured is None:
+        return
+    if not configured.isascii() or not configured.isdecimal() or len(configured) > 16:
+        raise ValueError("Invalid REPOFORGE_SDK_MIN_FREE_BYTES")
+    root = Path(destination).absolute()
+    while not root.exists() and root != root.parent:
+        root = root.parent
+    free = shutil.disk_usage(root).free
+    if free < int(configured):
+        raise OSError(28, f"SDK_STAGE_SPACE_INSUFFICIENT stage={stage} free={free} required={configured}", str(root))
 
 
 @dataclass(frozen=True)
@@ -222,11 +238,7 @@ def _create_nuget_isolated_build_profile(
 
 
 
-def _run_nuget_isolated_build(
-    profile: NuGetIsolatedBuildProfile,
-    *,
-    command_runner: Callable[..., Any] = subprocess.run,
-) -> NuGetIsolatedBuildExecution:
+def _prepare_nuget_isolated_environment(profile: NuGetIsolatedBuildProfile) -> dict[str, str]:
     for path in (
         profile.packages_path,
         profile.http_cache_path,
@@ -243,8 +255,16 @@ def _run_nuget_isolated_build(
             )
     else:
         profile.user_config_file.write_bytes(source_config)
-    environment = os.environ.copy()
-    environment.update(profile.environment)
+    return _process_environment(profile)
+
+
+def _run_nuget_isolated_build(
+    profile: NuGetIsolatedBuildProfile,
+    *,
+    command_runner: Callable[..., Any] = subprocess.run,
+) -> NuGetIsolatedBuildExecution:
+    require_stage_space(profile.packages_path, "prepare_restore")
+    environment = _prepare_nuget_isolated_environment(profile)
     common = {
         "cwd": profile.working_directory,
         "capture_output": True,
@@ -256,6 +276,7 @@ def _run_nuget_isolated_build(
         "env": environment,
     }
     started = time.perf_counter()
+    require_stage_space(profile.packages_path, "restore")
     restore = command_runner(profile.restore_command, **common)
     if restore.returncode != 0:
         return NuGetIsolatedBuildExecution(
@@ -267,6 +288,7 @@ def _run_nuget_isolated_build(
             build_stderr="",
             duration_ms=int((time.perf_counter() - started) * 1000),
         )
+    require_stage_space(profile.working_directory, "build")
     build = command_runner(profile.build_command, **common)
     return NuGetIsolatedBuildExecution(
         restore_exit_code=int(restore.returncode),
@@ -292,8 +314,8 @@ def _run_nuget_isolated_verification_command(
         raise LocalEntryError(
             "Run-local objective verification command must contain non-empty strings."
         )
-    environment = os.environ.copy()
-    environment.update(profile.environment)
+    require_stage_space(profile.working_directory, "verify")
+    environment = _process_environment(profile)
     from src.mod_agent.build.adapter import run_build_profile_command
 
     return run_build_profile_command(
@@ -302,6 +324,28 @@ def _run_nuget_isolated_verification_command(
                      timeout_seconds=profile.timeout_seconds),
         environment=environment, command_runner=command_runner,
     )
+
+
+def _process_environment(profile: NuGetIsolatedBuildProfile) -> dict[str, str]:
+    """Merge SDK overrides without inherited aliases of protected names.
+
+    Scope: SDK subprocesses owned by this NuGet profile.
+    为什么要有它：SDK 保护项在各平台都按名称忽略大小写校验，其他变量沿用宿主系统的大小写语义。
+    """
+    environment = os.environ.copy()
+    overrides = profile.environment
+    protected = dict(getattr(profile, "protected_environment", ()))
+    names = {key.casefold() for key in (overrides if os.name == "nt" else protected)}
+    if names:
+        environment = {key: value for key, value in environment.items()
+                       if key.casefold() not in names}
+    environment.update(overrides)
+    for name, expected in protected.items():
+        matching = [(key, value) for key, value in environment.items()
+                    if key.casefold() == name.casefold()]
+        if matching != [(name, expected)]:
+            raise ValueError("DOTNET_PROCESS_ENVIRONMENT_GUARD_FAILED: " + name)
+    return environment
 
 
 

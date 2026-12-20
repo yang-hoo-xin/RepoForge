@@ -1,19 +1,15 @@
 """Planning primitives for controlled code-generation workflow."""
 
-from .feature_spec import FeatureSpecBuilder
-from .implementation_plan import ImplementationPlanner
-from .models import FeatureSpec, ImplementationPlan, ModPlanningBrief, RequestPlan, Uncertainty
-from .planning_brief import ModPlanningBriefBuilder
-from .request_planner import RequestPlanner
+from .._exports import lazy_exports as _lazy_exports
 
-__all__ = [
-    "FeatureSpec",
-    "FeatureSpecBuilder",
-    "ImplementationPlan",
-    "ImplementationPlanner",
-    "ModPlanningBrief",
-    "ModPlanningBriefBuilder",
-    "RequestPlan",
-    "RequestPlanner",
-    "Uncertainty",
-]
+__all__, __getattr__, __dir__ = _lazy_exports(globals(), {
+    "FeatureSpec": "models",
+    "FeatureSpecBuilder": "feature_spec",
+    "ImplementationPlan": "models",
+    "ImplementationPlanner": "implementation_plan",
+    "ModPlanningBrief": "models",
+    "ModPlanningBriefBuilder": "planning_brief",
+    "RequestPlan": "models",
+    "RequestPlanner": "request_planner",
+    "Uncertainty": "models",
+})

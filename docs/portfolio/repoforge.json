@@ -1,0 +1,35 @@
+{
+  "schema_version": "project-application.v1",
+  "project": "RepoForge",
+  "project_url": "https://github.com/yang-hoo-xin/RepoForge",
+  "claims": [
+    {
+      "id": "development-tools",
+      "verification_status": "已确认",
+      "allowed_uses": ["tools_models"],
+      "candidate_wording": "我用 ChatGPT 讨论需求与验收标准，用 OpenAI Codex 阅读仓库、实现修改并运行回归。产品侧使用 Ollama 接入本地 Qwen 模型，以 LangGraph 编排工具调用（Tool Calling），通过 Trace 对照模型发出的请求、工具回执和最终产物。",
+      "sources": ["https://github.com/yang-hoo-xin/RepoForge/blob/main/docs/PUBLIC_RESULTS.md", "https://github.com/yang-hoo-xin/RepoForge/issues/37#issuecomment-7153392702"]
+    },
+    {
+      "id": "project-and-contribution",
+      "verification_status": "已确认",
+      "allowed_uses": ["project_experience"],
+      "candidate_wording": "RepoForge 是我的个人项目，目标是让开发者围绕真实 C#/.NET 仓库与 Coding Agent 对话，查清现象后再决定是否修复。我负责需求拆解、技术取舍和验收设计，借助 Codex 推进实现。系统用 Python 和 LangGraph 串联意图路由、源码检索、隔离候选和行为测试，把每项修改绑定到具体源码版本。服务层用 FastAPI、独立 Worker 和 Redis 处理异步任务。",
+      "sources": ["https://github.com/yang-hoo-xin/RepoForge", "https://github.com/yang-hoo-xin/RepoForge/issues/34", "https://github.com/yang-hoo-xin/RepoForge/blob/main/docs/PUBLIC_RESULTS.md"]
+    },
+    {
+      "id": "artifact-based-regression",
+      "verification_status": "已确认",
+      "allowed_uses": ["project_experience"],
+      "candidate_wording": "在 BenchmarkDotNet 双格式导出案例中，故障版和修复版的进程都正常退出。我用同一配置核对报告名称、格式和测量行。工程验收记录了故障版的一份 Atlassian 报告，以及已知修复候选的 GitHub、Atlassian 两份报告。",
+      "sources": ["https://github.com/yang-hoo-xin/RepoForge/issues/32#issuecomment-7124510262"]
+    },
+    {
+      "id": "serilog-repository-acceptance",
+      "verification_status": "已确认",
+      "allowed_uses": ["project_experience"],
+      "candidate_wording": "在已知的 Serilog #1906 开发用例上，产品模型依据公开测试反馈修订候选。最终版本通过 739/739 项公开检查和 739/739 项独立验收，并完成隔离构建与交付核验。",
+      "sources": ["https://github.com/yang-hoo-xin/RepoForge/issues/25#issuecomment-6680496840"]
+    }
+  ]
+}

@@ -41,6 +41,33 @@ raise SystemExit(cli.main([
 '''
 
 
+def test_planning_stays_lightweight_and_execution_imports_remain_available() -> None:
+    probe = """
+import sys
+from src.mod_agent import cli
+from scripts import dsh_run_request
+assert cli.main(["plan-request", "Investigate a missing report"]) == 0
+assert "src.mod_agent._cli_execution" not in sys.modules
+assert "src.mod_agent.local_entry" not in sys.modules
+assert "src.mod_agent.patch_worker_configuration" not in sys.modules
+from src.mod_agent.domain.csharp_repository_backend import CSharpRepositoryProfile
+assert "jieba" not in sys.modules
+assert "src.libs.llm" not in sys.modules
+from src.mod_agent.cli import *
+assert run_local_request is cli.run_local_request
+assert "run_local_request" in dir(cli)
+assert not hasattr(cli, "run")
+"""
+    result = subprocess.run(
+        [sys.executable, "-B", "-c", probe],
+        cwd=Path(__file__).resolve().parents[2],
+        capture_output=True,
+        timeout=30,
+    )
+    assert result.returncode == 0, result.stderr.decode("utf-8", errors="replace")
+    assert json.loads(result.stdout)["writes_performed"] is False
+
+
 def _run_cli(encoding: str, outcome: str) -> subprocess.CompletedProcess[bytes]:
     return subprocess.run(
         [sys.executable, "-B", "-c", _COLD_PROCESS, encoding, outcome, _SOURCE_TEXT],

@@ -1,31 +1,19 @@
 """Domain adapter and GameProfile contracts."""
 
-from .gtfo import GTFOAdapter, GTFO_DOMAIN_NAME, build_gtfo_profile
-from .models import (
-    DomainAdapter,
-    DomainAdapterRegistry,
-    DomainPathDecision,
-    DomainProfile,
-    DomainReviewPolicy,
-    DomainRoute,
-    EvidenceQuery,
-    RuntimeProfile,
-    VerificationPlan,
-)
-from .unsupported import UnsupportedDomainAdapter
+from .._exports import lazy_exports as _lazy_exports
 
-__all__ = [
-    "DomainAdapter",
-    "DomainAdapterRegistry",
-    "DomainPathDecision",
-    "DomainProfile",
-    "DomainReviewPolicy",
-    "DomainRoute",
-    "EvidenceQuery",
-    "GTFOAdapter",
-    "GTFO_DOMAIN_NAME",
-    "RuntimeProfile",
-    "UnsupportedDomainAdapter",
-    "VerificationPlan",
-    "build_gtfo_profile",
-]
+__all__, __getattr__, __dir__ = _lazy_exports(globals(), {
+    "DomainAdapter": "models",
+    "DomainAdapterRegistry": "models",
+    "DomainPathDecision": "models",
+    "DomainProfile": "models",
+    "DomainReviewPolicy": "models",
+    "DomainRoute": "models",
+    "EvidenceQuery": "models",
+    "GTFOAdapter": "gtfo",
+    "GTFO_DOMAIN_NAME": "gtfo",
+    "RuntimeProfile": "models",
+    "UnsupportedDomainAdapter": "unsupported",
+    "VerificationPlan": "models",
+    "build_gtfo_profile": "gtfo",
+})

@@ -1,13 +1,48 @@
-# DSH product execution, request preparation and review
+# RepoForge Agent for DSH
+
+## Start the local repository conversation
+
+From the RepoForge checkout, using its Python environment and an installed official
+`@deepseek-ai/dsh` `0.1.2-rc.1` package, run these arguments with Node.js 24 or later.
+
+```text
+python -m scripts.start_repository_chat --execution-config <execution.json> --dsh-package <installed-package-directory> --home <dedicated-directory>
+```
+
+Use `--node <executable>` if Node.js is outside `PATH`, `--port <number>` to
+change the default port `3087`, or `--no-open` to print the browser URL without
+opening it. The host listens on `127.0.0.1`. Stop it with Ctrl+C. Reuse the same
+`--home` and configuration path to reopen native DSH conversations after a restart.
+The launcher claims an empty directory for this home and binds it to that
+configuration path and repository. 为什么要有它：本地宿主保留会话历史与启动范围，其他工作区不能接管原会话。
+
+The execution configuration must select the local-model Repository Task Agent v2.
+The native **RepoForge Agent** preset displays the model named in that configuration.
+The repository backend carries out model calls under the existing execution profile.
+In DSH, choose the configured repository as the workspace, then use plain messages
+or `/repo <需求正文>`. Both routes validate the actual native session directory
+before calling the model. The repository-only profile registers only `/repo`
+from this integration. 为什么要有它：切换目录不会把请求发到看不见的另一份仓库，模型开销和权限仍由产品后端记录。
+
+To choose the delivery goal yourself in the repository-only profile, send
+`/repo --explain <complete request>` or `/repo --repair <complete request>`.
+Both start a new task in the current configured repository, use zero routing-model
+calls and keep the configured permissions and task budget. Repair still needs
+Build permission. If this session is waiting for a clarification, answer it first
+or use the explicit command in a new session for the same repository.
+为什么要有它：用户能直接选择交付目标，已有澄清和修复授权仍由原任务入口处理。
 
 ## Natural-language task entry
 
-`/mod <需求正文>` uses the configured local model once to select a new independent
-Mod, a new requirement on an existing project, continuation of the same request,
-or a clarification. It then invokes the existing Python entry and Graph with the
-literal request. `/mod --task <run_id> -- <后续需求>` selects prior task context
-after restart; subsequent `/mod` requests in the same user session retain that
+`/repo <需求正文>` sends an explicit repository task to RepoForge Agent. For example,
+`/repo 请查一下当前仓库为什么只生成了一份报告。` requests an investigation. The configured
+local router selects the appropriate existing project, new project, continuation,
+or clarification before invoking the Python entry and Graph with the literal
+request. `/repo --task <run_id> -- <后续需求>` selects prior task context
+after restart; subsequent `/repo` requests in the same user session retain that
 selection. 为什么要有它：起点由自然语言和明确任务上下文共同确定，不能把新需求丢进旧请求的续跑。
+
+Existing file-URL installations can reload their current plugin path. Use `/repo` for new requests that previously used `/mod`. Saved `/mod` results can still be opened in their original conversation.
 
 Routing records and native model observations are saved under `.dsh-routing`.
 The routing allowance is one additional call per user turn; a new product task retains the
@@ -35,7 +70,7 @@ searches the configured existing/new workspaces and rejects duplicate identities
 `--route-preview` performs selection and records
 its model cost without initializing or executing a product task.
 
-After a clarification, the next `/mod` answer in the same session retains the
+After a clarification, the next `/repo` answer in the same session retains the
 original request, constraints, question and cumulative routing cost. Python callers
 use `--conversation-id`, `--routing-turn-id` and, when explicitly selecting a pending
 question, `--clarification-for`. Replaying the same turn and inputs returns its recorded
@@ -275,7 +310,7 @@ in audit 0.39.1. These operations made no new model or product execution calls.
 `/mod-run` now invokes the original local `run-request` entry. Empty input previews
 the administrator-configured project, model and arguments; a description starts
 one actual product run with explicit model/stage budgets and deferred approval.
-The original Mod Agent performs investigation, generation and verification. DSH's
+RepoForge Agent performs investigation, generation and verification. DSH's
 own model loop remains disabled. This is an execution entry, not a second Agent
 or a complete persistent conversational workflow.
 
@@ -336,9 +371,25 @@ The tested host is official `@deepseek-ai/dsh` **0.1.2-rc.1**, on Node 24.19.0.
 The host includes the pinned peer modules; no replacement Agent or renderer is
 implemented here. Future DSH compatibility needs acceptance against that version.
 
+### Ordinary web prompts
+
+Set `ordinaryMessages: true` on the server plugin with the existing
+`executionConfigPath` or `newTaskConfigPath`. The plugin sends the exact web
+prompt to the existing natural request router in ordinary-message mode. For
+this mode, the DSH session's working directory must match the configured target
+repository. An active parent task must belong to the same repository. For
+example, the router can reply to `只出了一份报告。` without starting a task, or start
+an investigation for `请解释为什么只出了一份报告。`. A repair request uses the existing
+approval flow. The plugin shows the backend reply in the standard DSH command
+result and includes the verification label, source locations and report
+references for a completed explanation. The DSH prompt controller requires a
+selectable provider, and the plugin rejects the stock model step before
+transmission. Explicit `/repo` uses the task-routing entry.
+为什么要有它：原路由决定是否派发并提供答复和回执，普通消息只进入当前会话实际绑定的仓库。
+
 The current dedicated local deployment also disables the existing
 `ui-settings-models` and `ui-model-selection` rows: their DeepSeek onboarding and
-picker describe DSH's unused model loop, not the configured Mod Agent. No key or
+picker describe DSH's unused model loop, not the configured RepoForge Agent. No key or
 credential is removed. Product model/budget details remain in `/mod-run` preview.
 Real UI execution and restart readback are recorded in
 [the existing audit, section 0.37](../../docs/audits/PATCH_AGENT_PROGRESS_RECONCILIATION_20260905.md).
