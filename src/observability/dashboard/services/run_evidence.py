@@ -527,6 +527,7 @@ def _independent_verifier_main():
         task_agent_v2_semantic_state,
         task_agent_v2_tools,
     )
+    from src.mod_agent.artifacts.registry import default_artifact_contracts
     from src.mod_agent.build import baseline_repair  # noqa: F401
     from src.mod_agent.domain import repository_diagnostics  # noqa: F401
     from src.mod_agent.evaluation import (
@@ -538,6 +539,9 @@ def _independent_verifier_main():
     payload = json.load(sys.stdin)
     try:
         owner = None
+        if payload.get("kind") == "delivery":
+            # 为什么要有它：交付核验需要随包的固定契约，预加载它可保留原有任务读取范围，无须开放源码目录。
+            default_artifact_contracts()
         if payload.get("kind", "acceptance") == "acceptance":
             import hashlib
             import types

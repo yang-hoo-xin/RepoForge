@@ -27,12 +27,18 @@ from tests.unit.test_task_agent_v2_delivery import delivery_case as delivery_cas
 def test_native_v2_resume_revalidates_registered_task_binding_before_provider(
         repository_workspace, tmp_path, monkeypatch, capsys):
     from scripts import dsh_run_request as bridge
+    from src.mod_agent.domain import csharp_repository_backend as backend
     from src.mod_agent.task_agent_v2_execution import TaskAgentExecutionV2
     from tests.unit.test_csharp_repository_backend import _profile
     from tests.unit.test_task_agent_v2_product_entry import (
         test_v2_normal_cli_empty_registry_retarget_and_product_handoff,
     )
 
+    # 为什么要有它：此离线用例校验 Windows 任务登记与恢复时的文件绑定，跨平台只模拟宿主标识，保留原策略和引用校验。
+    policy = backend.registered_repository_execution_policy()
+    if policy["host_platform"] == "unsupported":
+        monkeypatch.setattr(backend, "registered_repository_execution_policy",
+                            lambda: {**policy, "host_platform": "windows"})
     profile, source = _profile(tmp_path / "registered")
     limits = tmp_path / "limits.json"
     limits.write_text(json.dumps({"requirement_projection": 2, "requirement_findings": 2,
@@ -772,6 +778,7 @@ def test_cli_resumes_applied_public_failure_from_actual_source_and_requires_new_
     )
     from src.mod_agent.task_agent_v2_state import TaskAgentV2State, load_v2_artifact
     from tests.unit.test_task_agent_v2_delivery import approve
+    from tests.unit.test_task_agent_v2_product_entry import _observed_line_edit
 
     store, checkpoint, isolated, prepared = delivery_case
     old_checkpoint = load_v2_artifact(store, checkpoint)
@@ -816,11 +823,11 @@ def test_cli_resumes_applied_public_failure_from_actual_source_and_requires_new_
             name, args = "binding_add", {"expected_registry_ref": facts["binding_registry_ref"], "source_view_ref": last["source_view_ref"],
                 "target_selector": "Library/Arithmetic.cs", "rationale": "Controlled post-Apply revision", "expected_validation": "Same public tests"}
         elif len(requests) == 3:
-            name, args = "candidate_submit", {"parent_revision_ref": facts["current_revision_ref"], "edits": [{
-                "binding_id": last["binding_id"], "source_view_ref": view["source_view_ref"],
-                "before_text": "=> value * Factor.Multiplier;", "after_text": "=> (value * Factor.Multiplier);",
-                "rationale": "Controlled equivalent edit to test post-Apply continuity"}]}
+            view["binding_id"] = last["binding_id"]
+            name, args = "candidate_submit", {"edits": [
+                _observed_line_edit(view, "=> value * Factor.Multiplier;", "=> (value * Factor.Multiplier);")]}
         elif len(requests) == 4:
+            assert last["edit_explanations"][0]["binding_id"] == view["binding_id"]
             name, args = "candidate_check", {"candidate_ref": facts["current_revision_ref"]}
         else:
             assert len(requests) == 5 and last["status"] == "passed"

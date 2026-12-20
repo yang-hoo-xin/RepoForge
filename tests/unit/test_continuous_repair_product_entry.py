@@ -15,6 +15,7 @@ from tests.unit.test_csharp_repository_backend import _profile
 from tests.unit.test_csharp_repository_product_entry import (
     repository_workspace as repository_workspace,
 )
+from tests.unit.test_task_agent_v2_product_entry import _observed_line_edit
 
 
 def test_normal_cli_no_plan_or_binding_gate_retains_observation_and_repairs(
@@ -106,10 +107,8 @@ def test_normal_cli_no_plan_or_binding_gate_retains_observation_and_repairs(
                 assert signal["consecutive_navigation_returns"] == 8
                 assert "eight consecutive" in signal["guidance"]
             assert not current["valid_bindings"]
-            name, arguments = "candidate_submit", {"parent_revision_ref": revision, "edits": [{
-                "path": "Library/Arithmetic.cs", "source_view_ref": last["source_view_ref"],
-                "before_text": "=> value;", "after_text": "=> value * 3;",
-            }]}
+            name, arguments = "candidate_submit", {"edits": [
+                _observed_line_edit(last, "=> value;", "=> value * 3;")]}
             content = "Test an intentionally incorrect controlled multiplier hypothesis."
             memory["phase"] = "check_first"
         elif phase == "check_first":
@@ -131,10 +130,8 @@ def test_normal_cli_no_plan_or_binding_gate_retains_observation_and_repairs(
         elif phase == "repair":
             assert current["current_check_ref"] == memory["failed_check"]
             assert "value * 3" in last["text"]
-            name, arguments = "candidate_submit", {"parent_revision_ref": revision, "edits": [{
-                "path": "Library/Arithmetic.cs", "source_view_ref": last["source_view_ref"],
-                "before_text": "value * 3", "after_text": "value * 2",
-            }]}
+            name, arguments = "candidate_submit", {"edits": [
+                _observed_line_edit(last, "value * 3", "value * 2")]}
             memory["phase"] = "check_repair"
         elif phase == "check_repair":
             assert revision != memory["failed_candidate"]

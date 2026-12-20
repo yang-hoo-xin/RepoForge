@@ -235,8 +235,8 @@ def test_received_fourth_search_can_recover_to_inspectable_pause_and_continue(re
             raise KeyboardInterrupt()
         return reference
 
-    def record_effect(session, name, arguments):
-        result = original_execute(session, name, arguments)
+    def record_effect(session, name, arguments, window=None):
+        result = original_execute(session, name, arguments, window)
         if name == "source_search":
             effects.append(session._origin(name, arguments)["call_id"])
         return result
