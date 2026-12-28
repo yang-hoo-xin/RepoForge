@@ -2,9 +2,13 @@
 
 用自己的话描述故障和必须保留的行为。RepoForge 帮你定位代码、提出补丁，把改前和改后的测试结果放在一起，方便你决定是否采用。
 
-**Windows 预览版 16 r4**　目前可在线查看效果，尚未开放下载。
+### [⬇ 下载 Windows v0.0.1 预览版（x64 ZIP）](https://github.com/yang-hoo-xin/RepoForge/releases/download/windows-v0.0.1/RepoForge-Windows-x64-Preview16-r4.zip)
 
-[看审阅界面](#测试通过后为何暂缓应用) · [看购物车实测](#一行代码修好购物车) · [试用方法](#如何试用) · [公开源码](#公开源码)
+[发布说明](https://github.com/yang-hoo-xin/RepoForge/releases/tag/windows-v0.0.1) · [SHA-256 校验文件](https://github.com/yang-hoo-xin/RepoForge/releases/download/windows-v0.0.1/RepoForge-Windows-x64-Preview16-r4.zip.sha256) · [免密钥看示例](#如何试用) · [购物车实测](#一行代码修好购物车) · [公开源码](#公开源码)
+
+Windows 10/11 x64 · .NET Framework 4.8 · 未签名 · 内部构建 Preview 16 r4
+
+仅建议在可信项目的本地副本上试用。
 
 ## 测试通过后为何暂缓应用
 
@@ -32,7 +36,13 @@
 
 ## 如何试用
 
-以下步骤适用于持有 16 r4 便携包的用户。公开源码压缩包不含客户端。
+**先核对下载文件。** 下载上方 ZIP 和校验文件，放在同一目录。在该目录打开 PowerShell 运行以下命令。结果为 `True` 才继续，若为 `False` 或出现错误，请勿运行。GitHub 的 Source code 归档不含客户端。
+
+```powershell
+$zip = 'RepoForge-Windows-x64-Preview16-r4.zip'
+$expected = (Get-Content -LiteralPath "$zip.sha256" -Raw).Split(' ')[0]
+(Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash -eq $expected
+```
 
 **先看示例，无需密钥。** 确认 Windows 10/11 x64 已有 .NET Framework 4.8，将 ZIP 完整解压到仓库外新的可写目录。双击 `RepoForge.exe`，点击 **先看示例 → 查看修改要点**，就能看见上面那行修改。这里回放已完成的检查，不访问你的仓库、不调用模型，也不重新跑测试。
 
